@@ -1,14 +1,31 @@
-/* Audit patrimoine – saisie terrain hors ligne (POC). Aucun appel réseau : tout reste sur l'appareil. */
+/* Mortsauf – saisie terrain hors ligne de l'audit patrimoine. Aucun appel réseau : tout reste sur l'appareil. */
 'use strict';
 const C = window.CONFIG;
+const APP = 'Mortsauf';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const ETATS = C.lists.L_Etat;
+const BAD = e => e === 'Mauvais' || e === 'Hors service / Inexistant';
 const TECH = Object.fromEntries(C.technique.map(r => [r.row, r]));
-const ui = { audit: null, tab: 'visite', lot: null, photoTarget: null };
+const STD = C.technique.filter(r => r.comp);                       // lignes composant pré-remplies
+const GENERAL_ROWS = C.technique.filter(r => !r.lot).map(r => r.row);
+const lotFreeRows = l => C.technique.filter(r => r.lot === l && !r.comp).map(r => r.row);
+
+/* Emplacements des photos du rapport (feuille, plage fusionnée de la trame) */
+const SLOTS = [
+  { k: 'principale', label: 'Photo principale (page de garde)', sheet: 'Page de garde', rng: 'B20:H33', req: 1 },
+  { k: 'facade_nord', label: 'Façade Nord', sheet: 'Plans', rng: 'B47:I58', req: 1 },
+  { k: 'facade_sud', label: 'Façade Sud', sheet: 'Plans', rng: 'B61:I72', req: 1 },
+  { k: 'facade_est', label: 'Façade Est', sheet: 'Plans', rng: 'B75:I86', req: 1 },
+  { k: 'facade_ouest', label: 'Façade Ouest', sheet: 'Plans', rng: 'B89:I100', req: 1 },
+  { k: 'plan_masse', label: 'Plan de masse (souvent au bureau)', sheet: 'Plans', rng: 'B7:I24', req: 0 },
+  { k: 'vue_aerienne', label: 'Vue aérienne (souvent au bureau)', sheet: 'Plans', rng: 'B27:I44', req: 0 }
+];
+
+const ui = { audit: null, tab: 'visite', lot: null, photoTarget: null, slotTarget: null, focus: null };
 const thumbs = new Map();
 
-/* ---------------- IndexedDB ---------------- */
+/* ---------------- IndexedDB (nom de base inchangé : les audits existants sont conservés) ---------------- */
 let db;
 function openDB() {
   return new Promise((ok, ko) => {
@@ -31,6 +48,112 @@ const dbAll = s => tx(s, 'readonly', st => st.getAll());
 const dbGet = (s, k) => tx(s, 'readonly', st => st.get(k));
 const dbPut = (s, v) => tx(s, 'readwrite', st => st.put(v));
 const dbDel = (s, k) => tx(s, 'readwrite', st => st.delete(k));
+
+/* ---------------- Modèle de données v2 : « items » indépendants des lignes de la trame ----------------
+   item = { id, base (ligne de la trame si composant pré-rempli, sinon null), lot, comp, ouv, loc, rep, an,
+            etat, cts: [constats], pr, q, ord }
+   Les lignes de la trame ne sont attribuées qu'à l'export (voir allocate). */
+function migrate(a) {
+  if (!a.items) a.items = {};
+  if (!a.rp) a.rp = {};
+  if (a.t) {                                    // ancien format (une clé par ligne de la trame)
+    Object.entries(a.t).forEach(([r, d]) => {
+      r = +r; const o = TECH[r]; if (!o) return;
+      const id = (o.comp ? 'r' : 'x') + r;
+      a.items[id] = {
+        id, base: o.comp ? r : null, lot: o.lot || d.lot || '', comp: d.comp || o.comp || '',
+        ouv: d.ouv || '', loc: d.loc || '', rep: '', an: d.an || '', etat: d.etat || '',
+        cts: d.ct ? [d.ct] : [], pr: d.pr || '', q: d.q || '', ord: r
+      };
+    });
+    a.ph.forEach(p => { if (p.row != null) { p.item = (TECH[p.row] && TECH[p.row].comp ? 'r' : 'x') + p.row; delete p.row; } });
+    delete a.t;
+  }
+  a.ver = 2;
+  return a;
+}
+const stdId = r => 'r' + r;
+function getItem(id) {
+  if (ui.audit.items[id]) return ui.audit.items[id];
+  const r = +id.slice(1), o = TECH[r];
+  return { id, base: r, lot: o.lot, comp: o.comp, ouv: '', loc: '', rep: '', an: '', etat: '', cts: [], pr: '', q: '', ord: r, virtual: true };
+}
+function mutItem(id) {                          // matérialise un item virtuel avant modification
+  const it = getItem(id);
+  if (it.virtual) { delete it.virtual; ui.audit.items[id] = it; }
+  return it;
+}
+const itemPhotos = id => ui.audit.ph.filter(p => p.item === id).sort((a, b) => a.num - b.num);
+function hasContent(it, a = ui.audit) {
+  return !!(it.etat || it.cts.length || it.pr || it.q || it.ouv || it.loc || it.rep || it.an || a.ph.some(p => p.item === it.id));
+}
+const locText = it => [it.loc, it.rep].filter(Boolean).join(' – ');
+function constatOf(lot, ct) { return (C.constats[lot] || []).find(x => x.c === ct); }
+
+/* Items d'un lot, dans l'ordre d'affichage : chaque composant pré-rempli suivi de ses duplications, puis les ajouts libres */
+function lotItems(l, a = ui.audit) {
+  const extra = Object.values(a.items).filter(it => it.lot === l && it.base == null).sort((x, y) => x.ord - y.ord);
+  const out = [];
+  STD.filter(r => r.lot === l).forEach(r => {
+    out.push(a === ui.audit ? getItem(stdId(r.row)) : (a.items[stdId(r.row)] || { id: stdId(r.row), base: r.row, lot: l, comp: r.comp, cts: [], virtual: true }));
+    extra.filter(it => it.src === stdId(r.row)).forEach(it => out.push(it));
+  });
+  extra.filter(it => !it.src || !STD.some(r => stdId(r.row) === it.src)).forEach(it => out.push(it));
+  return out;
+}
+
+/* Contrôles de complétude */
+function itemIssues(it, group) {
+  const w = [];
+  if (BAD(it.etat) && !it.cts.length) w.push('constat à choisir');
+  if (it.cts.length && !it.etat) w.push('état à renseigner');
+  if (it.base == null && !it.comp) w.push('composant à préciser');
+  if (group > 1 && !it.loc && !it.rep) w.push('à localiser');
+  return w;
+}
+function groupSize(it, a = ui.audit) {
+  const key = it.base != null ? stdId(it.base) : it.src;
+  if (!key) return 1;
+  return 1 + Object.values(a.items).filter(x => x.src === key).length;
+}
+function itemStatus(it) {
+  if (itemIssues(it, groupSize(it)).length) return 'warn';
+  return it.etat ? 'done' : '';
+}
+
+/* ---------------- Attribution des lignes de la trame (export) ----------------
+   - composant pré-rempli : sa ligne d'origine pour le 1er constat ;
+   - duplications, ajouts et constats supplémentaires : lignes libres du lot, puis lignes 171-190 (lot écrit en colonne B). */
+function allocate(a) {
+  const used = new Set(), out = [], overflow = [];
+  const general = GENERAL_ROWS.slice();
+  const take = l => {
+    const r = lotFreeRows(l).find(x => !used.has(x)) ?? general.find(x => !used.has(x));
+    if (r != null) used.add(r);
+    return r;
+  };
+  STD.forEach(r => used.add(r.row));
+  C.lists.L_Lots.forEach(l => {
+    lotItems(l, a).forEach(it => {
+      if (it.virtual || !hasContent(it, a)) return;
+      const cts = it.cts.length ? it.cts : [''];
+      const lines = [];
+      cts.forEach((ct, i) => {
+        const row = i === 0 && it.base != null ? it.base : take(l);
+        if (row == null) { overflow.push({ it, ct }); return; }
+        lines.push({ row, ct, main: lines.length === 0 });
+      });
+      if (lines.length) out.push({ it, lines });
+    });
+  });
+  return { out, overflow, free: lotFreeRowsLeft(used) };
+}
+function lotFreeRowsLeft(used) {
+  const left = {};
+  C.lists.L_Lots.forEach(l => left[l] = lotFreeRows(l).filter(r => !used.has(r)).length);
+  left._general = GENERAL_ROWS.filter(r => !used.has(r)).length;
+  return left;
+}
 
 /* ---------------- Sauvegarde auto ---------------- */
 let saveTimer = null;
@@ -60,7 +183,7 @@ function toast(m, ms = 3000) {
 async function home() {
   if (saveTimer) await flush();
   ui.audit = null; ui.lot = null;
-  $('#tabs').classList.add('hidden'); $('#title').textContent = 'Audit patrimoine – Ville de Gray'; $('#save').textContent = '';
+  $('#tabs').classList.add('hidden'); $('#title').textContent = APP; $('#save').textContent = '';
   const audits = (await dbAll('audits')).sort((a, b) => b.updated - a.updated);
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
   let est = '';
@@ -69,6 +192,7 @@ async function home() {
   }
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   $('#main').innerHTML = `
+    <div class="brand"><img src="icon-192.png" alt=""><div><b>${APP}</b><div class="mut">Audit du patrimoine bâti – saisie terrain</div></div></div>
     ${!standalone ? '<div class="alert">Pour un usage hors ligne fiable, installez l\'application sur l\'écran d\'accueil (Safari : Partager › Sur l\'écran d\'accueil ; Chrome : ⋮ › Installer l\'application).</div>' : ''}
     ${!persisted ? '<div class="alert">Le stockage n\'est pas garanti par le navigateur : exportez chaque audit (ZIP) en fin de visite. <button type="button" class="btn sec" id="bPersist">Demander un stockage persistant</button></div>' : ''}
     <div class="card"><h2>Nouvel audit</h2>
@@ -80,7 +204,7 @@ async function home() {
         const unsaved = !a.exported || a.updated > a.exported;
         return `<div class="card audit"><div><b>${esc(a.libelle)}</b><div class="mut">${esc(a.code)} · modifié ${new Date(a.updated).toLocaleString('fr-FR')} · ${a.ph.length} photo(s)</div>
           <div class="mut" style="color:${unsaved ? 'var(--warn)' : 'var(--ok)'}">${unsaved ? '⚠ Modifications non exportées' : '✓ Exporté le ' + new Date(a.exported).toLocaleString('fr-FR')}</div></div>
-          <div><button type="button" class="btn" data-open="${a.id}">Ouvrir</button><button type="button" class="btn sec" data-del="${a.id}" aria-label="Supprimer">🗑</button></div></div>`;
+          <div><button type="button" class="btn" data-open="${esc(a.id)}">Ouvrir</button><button type="button" class="btn sec" data-del="${esc(a.id)}" aria-label="Supprimer">🗑</button></div></div>`;
       }).join('') : '<p class="mut">Aucun audit.</p>'}
     </div>
     <div class="card"><h2>Restaurer une sauvegarde</h2><p class="mut">Recharge un ZIP exporté par cette application (données + photos).</p>
@@ -97,21 +221,22 @@ async function createAudit() {
   const i = $('#newBat').value; if (i === '') return toast('Choisissez un bâtiment');
   const b = C.batiments[i];
   const a = {
-    id: b.code + '-' + Date.now().toString(36), libelle: b.libelle, code: b.code, nom: b.nom,
+    id: b.code + '-' + Date.now().toString(36), libelle: b.libelle, code: b.code, nom: b.nom, ver: 2,
     created: Date.now(), updated: Date.now(), exported: 0, nextNum: 1,
-    v: { 'Historique!D20': new Date().toISOString().slice(0, 10) }, t: {}, f: {}, ph: []
+    v: { 'Historique!D20': new Date().toISOString().slice(0, 10) }, items: {}, f: {}, ph: [], rp: {}
   };
   await dbPut('audits', a); openAudit(a.id);
 }
 async function deleteAudit(id) {
   const a = await dbGet('audits', id);
   const warn = (!a.exported || a.updated > a.exported) ? '\n\n⚠ Cet audit contient des modifications NON exportées.' : '';
-  if (!confirm(`Supprimer définitivement l'audit « ${a.libelle} » et ses ${a.ph.length} photo(s) de cette tablette ?${warn}`)) return;
+  if (!confirm(`Supprimer définitivement l'audit « ${a.libelle} » et ses photos de cette tablette ?${warn}`)) return;
   for (const p of a.ph) await dbDel('photos', p.id);
+  for (const r of Object.values(a.rp || {})) await dbDel('photos', r.id);
   await dbDel('audits', id); home();
 }
 async function openAudit(id) {
-  ui.audit = await dbGet('audits', id); ui.lot = null;
+  ui.audit = migrate(await dbGet('audits', id)); ui.lot = null;
   $('#title').textContent = ui.audit.libelle; $('#tabs').classList.remove('hidden');
   show(ui.tab);
 }
@@ -122,7 +247,7 @@ $('#tabs').addEventListener('click', e => { const t = e.target.closest('[data-t]
 function show(t) {
   ui.tab = t;
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.t === t));
-  ({ visite: rVisite, ident: rIdent, fonct: rFonct, tech: rTech, photos: rPhotos, export: rExport })[t]();
+  ({ visite: rVisite, ident: rIdent, fonct: rFonct, tech: rTech, rapport: rRapport, photos: rPhotos, export: rExport })[t]();
   window.scrollTo(0, 0);
 }
 
@@ -148,7 +273,7 @@ function field(f) {
 function bindCells(root) {
   root.querySelectorAll('[data-cell]').forEach(el => {
     const h = () => {
-      let v = el.value.trim();
+      const v = el.value.trim();
       if (el.type === 'number' && v !== '' && !isFinite(+v)) { toast('Nombre invalide'); return; }
       if (v === '') delete ui.audit.v[el.dataset.cell]; else ui.audit.v[el.dataset.cell] = v;
       el.classList.toggle('filled', v !== ''); touch();
@@ -196,117 +321,142 @@ function rFonct() {
 }
 
 /* ---------------- État technique ---------------- */
-const rowLot = r => TECH[r].lot || (ui.audit.t[r] && ui.audit.t[r].lot) || '';
-const rowComp = r => (ui.audit.t[r] && ui.audit.t[r].comp) || TECH[r].comp;
-const isVisible = r => TECH[r].comp || (ui.audit.t[r] && ui.audit.t[r].act);
-const rowPhotos = r => ui.audit.ph.filter(p => p.row === r).sort((a, b) => a.num - b.num);
-function constatOf(lot, ct) { return (C.constats[lot] || []).find(x => x.c === ct); }
-function rowStatus(r) {
-  const d = ui.audit.t[r] || {};
-  const bad = d.etat === 'Mauvais' || d.etat === 'Hors service / Inexistant';
-  if ((bad && !d.ct) || (d.ct && !d.etat)) return 'warn';
-  return d.etat ? 'done' : '';
-}
 function rTech() { ui.lot ? rLot() : rLots(); }
 function rLots() {
-  const lots = C.lists.L_Lots;
-  $('#main').innerHTML = `<p class="mut">Choisir un lot. Pour chaque composant : l'état, puis un constat type. Nature, criticité, préconisation, coût et programmation sont calculés dans la trame.</p>` +
-    lots.map(l => {
-      const rows = C.technique.filter(r => rowLot(r.row) === l && isVisible(r.row)).map(r => r.row);
-      const done = rows.filter(r => (ui.audit.t[r] || {}).etat).length;
-      const warn = rows.filter(r => rowStatus(r) === 'warn').length;
-      return `<button type="button" class="lot" data-lot="${esc(l)}"><span>${esc(l)}</span><span>${warn ? `<span class="badge" style="color:var(--warn)">⚠ ${warn}</span> ` : ''}<span class="badge">${done} / ${rows.length}</span></span></button>`;
+  const { overflow } = allocate(ui.audit);
+  $('#main').innerHTML = `<p class="mut">Choisir un lot. Pour chaque élément : état, constat(s), type d'ouvrage et localisation.
+    « ⧉ Dupliquer » sépare un élément en plusieurs (par étage, par aile…). Nature, criticité, préconisation, coût et programmation sont calculés dans la trame.</p>
+    ${overflow.length ? `<div class="alert">⚠ ${overflow.length} constat(s) ne tiennent plus dans les lignes de la trame : voir l'onglet Export.</div>` : ''}` +
+    C.lists.L_Lots.map(l => {
+      const its = lotItems(l);
+      const done = its.filter(it => it.etat).length;
+      const warn = its.filter(it => itemStatus(it) === 'warn').length;
+      return `<button type="button" class="lot" data-lot="${esc(l)}"><span>${esc(l)}</span><span>${warn ? `<span class="badge" style="color:var(--warn)">⚠ ${warn}</span> ` : ''}<span class="badge">${done} / ${its.length}</span></span></button>`;
     }).join('');
   $('#main').querySelectorAll('[data-lot]').forEach(b => b.onclick = () => { ui.lot = b.dataset.lot; rLot(); window.scrollTo(0, 0); });
 }
+function capacityText(l) {
+  const { free } = allocate(ui.audit);
+  return `Lignes libres dans la trame : ${free[l]} pour ce lot + ${free._general} communes`;
+}
 function rLot() {
-  const l = ui.lot;
-  const rows = C.technique.filter(r => rowLot(r.row) === l && isVisible(r.row)).map(r => r.row);
-  $('#main').innerHTML = `<button type="button" class="btn sec" id="bBack">‹ Lots</button><h2>${esc(l)}</h2><div id="rows">${rows.map(rowCard).join('')}</div>
-    <button type="button" class="btn big sec" id="bAdd">+ Ajouter un composant / constat</button>`;
+  const l = ui.lot, its = lotItems(l);
+  $('#main').innerHTML = `<button type="button" class="btn sec" id="bBack">‹ Lots</button><h2>${esc(l)}</h2>
+    <p class="mut" id="cap">${esc(capacityText(l))}</p>
+    <div id="rows">${its.map(cardHtml).join('')}</div>
+    <button type="button" class="btn big sec" id="bAdd">+ Ajouter un autre composant</button>`;
   $('#bBack').onclick = () => { ui.lot = null; rLots(); };
-  $('#bAdd').onclick = addRow;
-  rows.forEach(bindRow);
+  $('#bAdd').onclick = () => { const it = newItem({ lot: l }); rLot(); focusItem(it.id); };
+  its.forEach(it => bindCard(it.id));
+  if (ui.focus) { focusItem(ui.focus); ui.focus = null; }
 }
-function addRow() {
-  const l = ui.lot;
-  let r = C.technique.find(x => x.lot === l && !x.comp && !(ui.audit.t[x.row] && ui.audit.t[x.row].act));
-  if (!r) r = C.technique.find(x => !x.lot && !(ui.audit.t[x.row] && ui.audit.t[x.row].act));
-  if (!r) return toast('Plus de ligne libre dans la trame (184 lignes)');
-  ui.audit.t[r.row] = { act: 1, lot: r.lot ? undefined : l };
-  touch();
-  const div = document.createElement('div'); div.innerHTML = rowCard(r.row);
-  $('#rows').appendChild(div.firstElementChild); bindRow(r.row);
-  $(`#r${r.row}`).scrollIntoView({ behavior: 'smooth' });
+function focusItem(id) {
+  const el = document.getElementById('i-' + id);
+  if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1500); }
 }
-function rowCard(r) {
-  const d = ui.audit.t[r] || {}, lot = rowLot(r), comp = rowComp(r), blank = !TECH[r].comp;
-  const ct = d.ct ? constatOf(lot, d.ct) : null;
-  const bad = d.etat === 'Mauvais' || d.etat === 'Hors service / Inexistant';
-  let auto = '';
-  if (ct && ct.preco) auto = `<div class="auto"><b>Proposé :</b> ${esc(ct.preco)}<br>Nature ${esc(ct.nat)} · Criticité ${esc(ct.crit)} · ${esc(ct.typo)}</div>`;
-  else if (ct) auto = '<div class="auto">Pas de préconisation associée.</div>';
-  else if (bad) auto = '<div class="auto" style="color:var(--warn)">⚠ Choisir un constat type (sinon préconisation à saisir au bureau).</div>';
+function newItem(o) {
+  const id = 'n' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const it = Object.assign({ id, base: null, lot: ui.lot, comp: '', ouv: '', loc: '', rep: '', an: '', etat: '', cts: [], pr: '', q: '', ord: Date.now() }, o, { id });
+  ui.audit.items[id] = it; touch();
+  return it;
+}
+function duplicate(id) {
+  const s = getItem(id);
+  const src = s.base != null ? stdId(s.base) : (s.src || null);
+  const it = newItem({ lot: s.lot, comp: s.comp, ouv: s.ouv, loc: s.loc, rep: '', an: s.an, etat: s.etat, cts: s.cts.slice(), pr: '', q: '', src });
+  if (s.virtual) mutItem(id);
+  toast('Élément dupliqué : précisez sa localisation');
+  ui.focus = it.id; rLot();
+}
+
+function cardHtml(it) {
+  const lot = it.lot, std = it.base != null, n = groupSize(it);
+  const issues = itemIssues(it, n);
   const ouvs = C.ouvrages[lot] || [];
-  const unit = (ouvs.find(o => o.n === d.ouv) || {}).u;
-  const ph = rowPhotos(r);
+  const unit = (ouvs.find(o => o.n === it.ouv) || {}).u;
   const opt = (list, v) => list.map(o => `<option${String(o) === String(v ?? '') ? ' selected' : ''}>${esc(o)}</option>`).join('');
-  return `<div class="card row ${rowStatus(r)}" id="r${r}">
-    <div style="display:flex;justify-content:space-between;gap:8px"><b>N° ${r - 6} – ${esc(comp || 'Nouveau composant')}</b>${d.loc ? `<span class="badge">${esc(d.loc)}</span>` : ''}</div>
-    ${blank ? `<label class="f"><span>Composant</span><input data-k="comp" list="dlc${r}" value="${esc(d.comp || '')}" placeholder="Choisir ou saisir"><datalist id="dlc${r}">${(C.composants[lot] || []).map(o => `<option value="${esc(o)}">`).join('')}</datalist></label>` : ''}
-    <div class="chips" style="margin-top:8px">${ETATS.map(e => `<button type="button" class="chip e-${esc(e.split(' ')[0])}${d.etat === e ? ' on' : ''}" data-etat="${esc(e)}">${esc(e)}</button>`).join('')}</div>
-    <label class="f"><span>Constat type</span><select data-k="ct"><option value="">—</option>${opt((C.constats[lot] || []).map(x => x.c), d.ct)}</select></label>
-    ${auto}
-    <label class="f"><span>Précisions sur le constat</span><textarea data-k="pr" rows="2">${esc(d.pr || '')}</textarea></label>
-    <details${d.loc || d.ouv || d.an || d.q ? ' open' : ''}><summary>Localisation, ouvrage, année, quantité</summary><div class="grid">
-      <label class="f"><span>Localisation</span><select data-k="loc"><option value="">—</option>${opt(C.lists.L_Localisation, d.loc)}</select></label>
-      <label class="f"><span>Type d'ouvrage (facultatif)</span><select data-k="ouv"><option value="">—</option>${opt(ouvs.map(o => o.n), d.ouv)}</select></label>
-      <label class="f"><span>Année de mise en service</span><input data-k="an" type="number" inputmode="numeric" min="1500" max="2100" value="${esc(d.an || '')}"></label>
-      <label class="f"><span>Quantité${unit ? ' (' + esc(unit) + ')' : ''}</span><input data-k="q" type="number" inputmode="decimal" step="any" min="0" value="${esc(d.q || '')}">${ct && ct.f ? `<span class="mut">Forfait du constat : ${ct.f} € HT – il sera multiplié par la quantité dans la trame.</span>` : ''}</label>
-    </div></details>
-    <div><button type="button" class="btn sec" data-cam="${r}">📷 Photo</button><button type="button" class="btn sec" data-gal="${r}">🖼 Galerie</button></div>
-    <div class="thumbs">${ph.map(thumbHtml).join('')}</div>
-    ${blank ? `<button type="button" class="btn sec" data-rm="${r}" style="margin-top:6px">Retirer cette ligne</button>` : ''}
+  const avail = (C.constats[lot] || []).map(x => x.c).filter(c => !it.cts.includes(c));
+  const reps = [...new Set(Object.values(ui.audit.items).map(x => x.rep).filter(Boolean))];
+  const cts = it.cts.map(c => {
+    const k = constatOf(lot, c) || {};
+    return `<div class="ct"><div><b>${esc(c)}</b>${k.preco ? `<div class="mut">→ ${esc(k.preco)} · ${esc(k.nat)} · crit. ${esc(k.crit)}${k.f ? ` · forfait ${esc(k.f)} € HT × quantité` : ''}</div>` : ''}</div>
+      <button type="button" class="x" data-rmct="${esc(c)}" aria-label="Retirer le constat">✕</button></div>`;
+  }).join('');
+  const title = it.comp || 'Nouveau composant';
+  const where = locText(it);
+  return `<div class="card row ${itemStatus(it)}${std ? '' : ' dup'}" id="i-${esc(it.id)}">
+    <div class="hd"><b>${std ? `N° ${it.base - 6} – ` : '⧉ '}${esc(title)}</b>${where ? `<span class="badge">📍 ${esc(where)}</span>` : (n > 1 ? '<span class="badge" style="color:var(--warn)">📍 à localiser</span>' : '')}</div>
+    ${issues.length ? `<div class="mut" style="color:var(--warn)">⚠ ${esc(issues.join(' · '))}</div>` : ''}
+    ${std ? '' : `<label class="f"><span>Composant</span><input data-k="comp" list="dlc-${esc(it.id)}" value="${esc(it.comp)}" placeholder="Choisir ou saisir"><datalist id="dlc-${esc(it.id)}">${(C.composants[lot] || []).map(o => `<option value="${esc(o)}">`).join('')}</datalist></label>`}
+    <div class="grid">
+      <label class="f"><span>Localisation</span><select data-k="loc"><option value="">—</option>${opt(C.lists.L_Localisation, it.loc)}</select></label>
+      <label class="f"><span>Repère précis (aile, pièce, n° de salle…)</span><input data-k="rep" list="dlr" value="${esc(it.rep)}" placeholder="ex. Aile Nord – salle 12"><datalist id="dlr">${reps.map(o => `<option value="${esc(o)}">`).join('')}</datalist></label>
+    </div>
+    <div class="chips" style="margin-top:4px">${ETATS.map(e => `<button type="button" class="chip e-${esc(e.split(' ')[0])}${it.etat === e ? ' on' : ''}" data-etat="${esc(e)}">${esc(e)}</button>`).join('')}</div>
+    <div class="f"><span class="lbl">Constat(s)</span>${cts}
+      <select data-addct><option value="">${it.cts.length ? '+ Ajouter un autre constat' : '+ Choisir un constat'}</option>${opt(avail, '')}</select></div>
+    <div class="grid">
+      <label class="f"><span>Type d'ouvrage</span><select data-k="ouv"><option value="">—</option>${opt(ouvs.map(o => o.n), it.ouv)}</select></label>
+      <label class="f"><span>Quantité${unit ? ' (' + esc(unit) + ')' : ''}</span><input data-k="q" type="number" inputmode="decimal" step="any" min="0" value="${esc(it.q)}"></label>
+    </div>
+    <label class="f"><span>Précisions</span><textarea data-k="pr" rows="2">${esc(it.pr)}</textarea></label>
+    <details${it.an ? ' open' : ''}><summary>Année de mise en service</summary>
+      <label class="f"><input data-k="an" type="number" inputmode="numeric" min="1500" max="2100" value="${esc(it.an)}"></label></details>
+    <div class="acts"><button type="button" class="btn sec" data-cam>📷 Photo</button><button type="button" class="btn sec" data-gal>🖼 Galerie</button>
+      <button type="button" class="btn sec" data-dup>⧉ Dupliquer</button>${std ? '' : '<button type="button" class="btn sec" data-rm>🗑 Retirer</button>'}</div>
+    <div class="thumbs">${itemPhotos(it.id).map(thumbHtml).join('')}</div>
   </div>`;
 }
-function bindRow(r) {
-  const el = $(`#r${r}`);
-  const d = () => (ui.audit.t[r] = ui.audit.t[r] || {});
-  const redraw = () => { const n = document.createElement('div'); n.innerHTML = rowCard(r); el.replaceWith(n.firstElementChild); bindRow(r); };
-  el.querySelectorAll('[data-etat]').forEach(b => b.onclick = () => { const o = d(); o.etat = o.etat === b.dataset.etat ? '' : b.dataset.etat; touch(); redraw(); });
-  el.querySelectorAll('select[data-k]').forEach(s => s.onchange = () => { d()[s.dataset.k] = s.value; touch(); redraw(); });
+let redrawing = false;
+function bindCard(id) {
+  const el = document.getElementById('i-' + id); if (!el) return;
+  const redraw = () => {
+    const cur = document.getElementById('i-' + id); if (!cur || redrawing) return;
+    const n = document.createElement('div'); n.innerHTML = cardHtml(getItem(id));
+    redrawing = true;
+    try { cur.replaceWith(n.firstElementChild); } finally { redrawing = false; }
+    bindCard(id);
+    const cap = $('#cap'); if (cap) cap.textContent = capacityText(ui.lot);
+  };
+  el.querySelectorAll('[data-etat]').forEach(b => b.onclick = () => { const it = mutItem(id); it.etat = it.etat === b.dataset.etat ? '' : b.dataset.etat; touch(); redraw(); });
+  el.querySelectorAll('select[data-k]').forEach(s => s.onchange = () => { mutItem(id)[s.dataset.k] = s.value; touch(); redraw(); });
   el.querySelectorAll('input[data-k],textarea[data-k]').forEach(i => {
     i.oninput = () => {
       if (i.type === 'number' && i.value !== '' && !isFinite(+i.value)) return;
-      d()[i.dataset.k] = i.value.trim(); touch();
+      mutItem(id)[i.dataset.k] = i.value.trim(); touch();
     };
-    if (i.dataset.k === 'comp') i.onchange = () => { const h = el.querySelector('b'); if (h) h.textContent = `N° ${r - 6} – ${i.value || 'Nouveau composant'}`; };
+    if (i.dataset.k === 'rep' || i.dataset.k === 'comp') i.onchange = redraw;
   });
-  el.querySelectorAll('[data-cam]').forEach(b => b.onclick = () => { ui.photoTarget = r; $('#fileCam').click(); });
-  el.querySelectorAll('[data-gal]').forEach(b => b.onclick = () => { ui.photoTarget = r; $('#fileGal').click(); });
-  bindThumbs(el, redraw);
+  const add = el.querySelector('[data-addct]');
+  add.onchange = () => { if (!add.value) return; const it = mutItem(id); it.cts.push(add.value); touch(); redraw(); };
+  el.querySelectorAll('[data-rmct]').forEach(b => b.onclick = () => { const it = mutItem(id); it.cts = it.cts.filter(c => c !== b.dataset.rmct); touch(); redraw(); });
+  el.querySelector('[data-cam]').onclick = () => { ui.photoTarget = id; ui.slotTarget = null; $('#fileCam').click(); };
+  el.querySelector('[data-gal]').onclick = () => { ui.photoTarget = id; ui.slotTarget = null; $('#fileGal').click(); };
+  el.querySelector('[data-dup]').onclick = () => duplicate(id);
   const rm = el.querySelector('[data-rm]');
   if (rm) rm.onclick = async () => {
-    if (!confirm('Retirer cette ligne et ses photos ?')) return;
-    for (const p of rowPhotos(r)) await removePhoto(p.id, true);
-    delete ui.audit.t[r]; touch(); el.remove();
+    if (!confirm('Retirer cet élément et ses photos ?')) return;
+    for (const p of itemPhotos(id)) await removePhoto(p.id, true);
+    delete ui.audit.items[id]; touch(); rLot();
   };
+  bindThumbs(el, redraw);
 }
 
 /* ---------------- Photos ---------------- */
 function thumbHtml(p) {
-  return `<div class="thumb"><img data-th="${p.id}" alt="Photo ${p.num}"><b>${p.num}</b><button type="button" data-delph="${p.id}" aria-label="Supprimer la photo ${p.num}">✕</button></div>`;
+  return `<div class="thumb"><img data-th="${esc(p.id)}" alt="Photo ${esc(p.num)}"><b>${esc(p.num)}</b><button type="button" data-delph="${esc(p.id)}" aria-label="Supprimer la photo ${esc(p.num)}">✕</button></div>`;
+}
+async function loadThumb(img) {
+  const id = img.dataset.th;
+  if (!thumbs.has(id)) { const rec = await dbGet('photos', id); if (rec) thumbs.set(id, URL.createObjectURL(rec.blob)); }
+  if (thumbs.has(id)) img.src = thumbs.get(id);
 }
 async function bindThumbs(root, after) {
   root.querySelectorAll('[data-delph]').forEach(b => b.onclick = async () => {
     if (!confirm('Supprimer cette photo ?')) return;
     await removePhoto(b.dataset.delph); after();
   });
-  for (const img of root.querySelectorAll('[data-th]')) {
-    const id = img.dataset.th;
-    if (!thumbs.has(id)) { const rec = await dbGet('photos', id); if (rec) thumbs.set(id, URL.createObjectURL(rec.blob)); }
-    if (thumbs.has(id)) img.src = thumbs.get(id);
-  }
+  for (const img of root.querySelectorAll('[data-th]')) await loadThumb(img);
 }
 async function removePhoto(id, silent) {
   ui.audit.ph = ui.audit.ph.filter(p => p.id !== id);
@@ -314,11 +464,11 @@ async function removePhoto(id, silent) {
   if (thumbs.has(id)) { URL.revokeObjectURL(thumbs.get(id)); thumbs.delete(id); }
   touch(); if (!silent) toast('Photo supprimée (son numéro n\'est pas réattribué)');
 }
-async function compress(file) {
+async function compress(file, px) {
   const url = URL.createObjectURL(file);
   try {
     const img = new Image(); img.src = url; await img.decode();
-    const k = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const k = Math.min(1, px / Math.max(img.naturalWidth, img.naturalHeight));
     const cv = document.createElement('canvas');
     cv.width = Math.round(img.naturalWidth * k); cv.height = Math.round(img.naturalHeight * k);
     cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
@@ -328,75 +478,128 @@ async function compress(file) {
 async function onFiles(e) {
   const files = [...e.target.files]; e.target.value = '';
   if (!files.length || !ui.audit) return;
+  if (ui.slotTarget) return onSlotFile(files[0]);
   for (const f of files) {
     if (ui.audit.nextNum > C.photosMax) { toast(`Limite de ${C.photosMax} photos de la trame atteinte`); break; }
     try {
-      const blob = await compress(f);
+      const blob = await compress(f, 1600);
       const id = ui.audit.id + '-p' + ui.audit.nextNum + '-' + Date.now().toString(36);
       await dbPut('photos', { id, blob });
-      ui.audit.ph.push({ id, num: ui.audit.nextNum++, row: ui.photoTarget, com: '', ts: Date.now() });
+      ui.audit.ph.push({ id, num: ui.audit.nextNum++, item: ui.photoTarget, com: '', ts: Date.now() });
+      if (ui.photoTarget) mutItem(ui.photoTarget);
       touch();
     } catch (err) { toast('Photo non enregistrée : ' + err.message); }
   }
   await flush();
   if (ui.tab === 'tech' && ui.photoTarget) {
-    const el = $(`#r${ui.photoTarget}`);
-    if (el) { const n = document.createElement('div'); n.innerHTML = rowCard(ui.photoTarget); el.replaceWith(n.firstElementChild); bindRow(ui.photoTarget); }
+    const el = document.getElementById('i-' + ui.photoTarget);
+    if (el) { const n = document.createElement('div'); n.innerHTML = cardHtml(getItem(ui.photoTarget)); el.replaceWith(n.firstElementChild); bindCard(ui.photoTarget); }
   } else if (ui.tab === 'photos') rPhotos();
 }
 $('#fileCam').onchange = onFiles; $('#fileGal').onchange = onFiles;
 
+function itemLabel(id) {
+  if (!id) return 'Photo générale';
+  const it = ui.audit.items[id] || (id[0] === 'r' ? getItem(id) : null);
+  if (!it) return 'Élément supprimé';
+  return `${it.lot} – ${it.comp || 'composant'}${locText(it) ? ' (' + locText(it) + ')' : ''}`;
+}
 function rPhotos() {
   const ph = [...ui.audit.ph].sort((a, b) => a.num - b.num);
-  $('#main').innerHTML = `<div class="card"><h2>Photos (${ph.length})</h2>
-    <p class="mut">Les photos prises depuis une ligne de l'état technique y sont liées automatiquement. Ajoutez ici les photos générales (façades, vues d'ensemble…).</p>
+  $('#main').innerHTML = `<div class="card"><h2>Photos des désordres (${ph.length})</h2>
+    <p class="mut">Les photos prises depuis un élément de l'état technique y sont liées automatiquement. Elles vont dans l'onglet « Rapport photos » de la trame.
+    Les façades et la photo principale se prennent dans l'onglet <b>Rapport</b>.</p>
     <button type="button" class="btn" id="pCam">📷 Photo générale</button><button type="button" class="btn sec" id="pGal">🖼 Galerie</button></div>
     ${ph.map(p => `<div class="card" style="display:flex;gap:12px;align-items:flex-start"><div class="thumbs" style="margin:0">${thumbHtml(p)}</div>
-      <div style="flex:1"><div class="mut">${p.row ? `Ligne N° ${p.row - 6} – ${esc(rowComp(p.row))} (${esc(rowLot(p.row))})` : 'Photo générale'}</div>
-      <input type="text" placeholder="Commentaire" data-pc="${p.id}" value="${esc(p.com)}"></div></div>`).join('')}`;
-  $('#pCam').onclick = () => { ui.photoTarget = null; $('#fileCam').click(); };
-  $('#pGal').onclick = () => { ui.photoTarget = null; $('#fileGal').click(); };
+      <div style="flex:1"><div class="mut">${esc(itemLabel(p.item))}</div>
+      <input type="text" placeholder="Commentaire" data-pc="${esc(p.id)}" value="${esc(p.com)}"></div></div>`).join('')}`;
+  $('#pCam').onclick = () => { ui.photoTarget = null; ui.slotTarget = null; $('#fileCam').click(); };
+  $('#pGal').onclick = () => { ui.photoTarget = null; ui.slotTarget = null; $('#fileGal').click(); };
   $('#main').querySelectorAll('[data-pc]').forEach(i => i.oninput = () => { ui.audit.ph.find(p => p.id === i.dataset.pc).com = i.value; touch(); });
   bindThumbs($('#main'), rPhotos);
+}
+
+/* ---------------- Photos du rapport (page de garde, façades, plans) ---------------- */
+async function onSlotFile(f) {
+  const k = ui.slotTarget; ui.slotTarget = null;
+  try {
+    const blob = await compress(f, 2000);
+    const old = ui.audit.rp[k];
+    const id = ui.audit.id + '-rp-' + k + '-' + Date.now().toString(36);
+    await dbPut('photos', { id, blob });
+    ui.audit.rp[k] = { id, ts: Date.now() };
+    if (old) { await dbDel('photos', old.id); if (thumbs.has(old.id)) { URL.revokeObjectURL(thumbs.get(old.id)); thumbs.delete(old.id); } }
+    touch(); await flush();
+  } catch (err) { toast('Photo non enregistrée : ' + err.message); }
+  if (ui.tab === 'rapport') rRapport();
+}
+function rRapport() {
+  const rp = ui.audit.rp;
+  const n = SLOTS.filter(s => s.req && rp[s.k]).length, nr = SLOTS.filter(s => s.req).length;
+  $('#main').innerHTML = `<div class="card"><h2>Photos du rapport (${n} / ${nr})</h2>
+    <p class="mut">Une photo par emplacement, insérée automatiquement à sa place dans la trame (page de garde, onglet Plans). Reprendre une photo remplace la précédente.</p></div>
+    <div class="slots">${SLOTS.map(s => `<div class="card slot ${rp[s.k] ? 'done' : (s.req ? '' : 'opt')}">
+      <b>${esc(s.label)}</b>
+      <div class="sp">${rp[s.k] ? `<img data-th="${esc(rp[s.k].id)}" alt="${esc(s.label)}">` : '<span class="mut">Aucune photo</span>'}</div>
+      <div><button type="button" class="btn sec" data-scam="${s.k}">📷 Photo</button><button type="button" class="btn sec" data-sgal="${s.k}">🖼 Galerie</button>
+      ${rp[s.k] ? `<button type="button" class="btn sec" data-sdel="${s.k}" aria-label="Supprimer">🗑</button>` : ''}</div></div>`).join('')}</div>`;
+  $('#main').querySelectorAll('[data-scam]').forEach(b => b.onclick = () => { ui.slotTarget = b.dataset.scam; $('#fileCam').click(); });
+  $('#main').querySelectorAll('[data-sgal]').forEach(b => b.onclick = () => { ui.slotTarget = b.dataset.sgal; $('#fileGal').click(); });
+  $('#main').querySelectorAll('[data-sdel]').forEach(b => b.onclick = async () => {
+    if (!confirm('Supprimer cette photo ?')) return;
+    const r = ui.audit.rp[b.dataset.sdel]; delete ui.audit.rp[b.dataset.sdel];
+    await dbDel('photos', r.id); touch(); rRapport();
+  });
+  $('#main').querySelectorAll('[data-th]').forEach(loadThumb);
 }
 
 /* ---------------- Export : fichier d'import trame (TSV) ---------------- */
 function buildImport(a) {
   const L = [];
   const e = s => String(s).replace(/\\/g, '\\\\').replace(/\t/g, ' ').replace(/\r?\n/g, '\\n');
-  const add = (ref, v, t = 's') => { const [sh, c] = ref.split('!'); L.push([sh, c, t, e(v)].join('\t')); };
+  const add = (ref, v, t = 's') => { const i = ref.lastIndexOf('!'); L.push([ref.slice(0, i), ref.slice(i + 1), t, e(v)].join('\t')); };
   add('Page de garde!B9', a.libelle);
   const types = {}; [...C.visite, ...C.identification].forEach(f => types[f.cell] = f.type);
   Object.entries(a.v).forEach(([k, v]) => add(k, v, types[k] === 'number' ? 'n' : types[k] === 'date' ? 'd' : 's'));
   Object.entries(a.f).forEach(([r, d]) => { if (d.a !== undefined) add(`Etat fonctionnel!D${r}`, d.a); if (d.c !== undefined) add(`Etat fonctionnel!F${r}`, d.c); });
-  Object.keys(a.t).map(Number).sort((x, y) => x - y).forEach(r => {
-    const d = a.t[r], o = TECH[r], S = 'Etat technique!';
-    if (!o) return;
-    const has = ['comp', 'ouv', 'loc', 'an', 'etat', 'ct', 'pr', 'q'].some(k => d[k]) || a.ph.some(p => p.row === r);
-    if (!has && !o.comp) return;
-    if (!o.lot && d.lot) add(S + 'B' + r, d.lot);
-    if (d.comp !== undefined && d.comp !== o.comp) add(S + 'C' + r, d.comp);
-    if (d.ouv !== undefined) add(S + 'D' + r, d.ouv);
-    if (d.loc !== undefined) add(S + 'E' + r, d.loc);
-    if (d.an !== undefined) add(S + 'F' + r, d.an, d.an === '' ? 's' : 'n');
-    if (d.etat !== undefined) add(S + 'I' + r, d.etat);
-    if (d.ct !== undefined) add(S + 'J' + r, d.ct);
-    if (d.pr !== undefined) add(S + 'K' + r, d.pr);
-    if (d.q !== undefined) add(S + 'P' + r, d.q, d.q === '' ? 's' : 'n');
+
+  const S = 'Etat technique!', { out, overflow } = allocate(a), firstRow = {};
+  out.forEach(({ it, lines }) => {
+    const main = lines[0].row;
+    firstRow[it.id] = main;
+    const loc = locText(it);
+    lines.forEach((ln, i) => {
+      const r = ln.row, o = TECH[r];
+      if (!o.lot) add(S + 'B' + r, it.lot);
+      if (it.comp && it.comp !== o.comp) add(S + 'C' + r, it.comp);
+      if (it.ouv) add(S + 'D' + r, it.ouv);
+      if (loc) add(S + 'E' + r, loc);
+      if (it.an) add(S + 'F' + r, it.an, 'n');
+      if (it.etat) add(S + 'I' + r, it.etat);
+      if (ln.ct) add(S + 'J' + r, ln.ct);
+      let pr = i === 0 ? it.pr : `Constat complémentaire du N° ${main - 6}`;
+      if (i === 0) {
+        const lost = overflow.filter(x => x.it === it).map(x => x.ct).filter(Boolean);
+        if (lost.length) pr = (pr ? pr + '\n' : '') + 'Autres constats (hors capacité de la trame) : ' + lost.join(' ; ');
+      }
+      if (pr) add(S + 'K' + r, pr);
+      if (it.q) add(S + 'P' + r, it.q, 'n');
+    });
   });
-  const byRow = {};
+  const byItem = {};
   a.ph.slice().sort((x, y) => x.num - y.num).forEach(p => {
     let com = p.com || '';
-    if (p.row) {
-      if (!byRow[p.row]) { byRow[p.row] = p.num; add('Etat technique!V' + p.row, p.num, 'n'); }
-      else com = `Lié au N° ${p.row - 6} – ${rowLotComp(a, p.row)}` + (com ? ' : ' + com : '');
+    const r = p.item ? firstRow[p.item] : null;
+    if (r) {
+      if (!byItem[p.item]) { byItem[p.item] = 1; add(S + 'V' + r, p.num, 'n'); }
+      else com = `Lié au N° ${r - 6}` + (com ? ' : ' + com : '');
     }
     if (com) add('Rapport photos!G' + (8 + p.num), com);
   });
-  const head = ['#AUDIT_TERRAIN', 'v1', a.code, a.libelle, new Date().toISOString(), C.version].map(e).join('\t');
+  SLOTS.forEach(s => { if (a.rp[s.k]) add(`${s.sheet}!${s.rng}`, `rapport/${s.k}.jpg`, 'img'); });
+  const head = ['#AUDIT_TERRAIN', 'v2', a.code, a.libelle, new Date().toISOString(), C.version].map(e).join('\t');
   return '\ufeff' + head + '\r\n' + L.join('\r\n') + '\r\n';
 }
-function rowLotComp(a, r) { return ((a.t[r] && a.t[r].comp) || TECH[r].comp || '') ; }
 
 /* ---------------- ZIP (sans compression, sans bibliothèque externe) ---------------- */
 const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -447,12 +650,18 @@ async function buildExport(a) {
   await flush();
   const enc = new TextEncoder(), files = [];
   files.push({ name: `${a.code}_import_trame.tsv`, data: enc.encode(buildImport(a)) });
-  files.push({ name: `${a.code}_sauvegarde.json`, data: enc.encode(JSON.stringify({ app: 'audit-gray', cfg: C.version, audit: a }, null, 1)) });
+  files.push({ name: `${a.code}_sauvegarde.json`, data: enc.encode(JSON.stringify({ app: 'mortsauf', cfg: C.version, audit: a }, null, 1)) });
   const missing = [];
   for (const p of a.ph.slice().sort((x, y) => x.num - y.num)) {
     const rec = await dbGet('photos', p.id);
     if (!rec) { missing.push(p.num); continue; }
     files.push({ name: `${a.code}/${p.num}.jpg`, data: new Uint8Array(await rec.blob.arrayBuffer()) });
+  }
+  for (const s of SLOTS) {
+    if (!a.rp[s.k]) continue;
+    const rec = await dbGet('photos', a.rp[s.k].id);
+    if (!rec) { missing.push(s.label); continue; }
+    files.push({ name: `${a.code}/rapport/${s.k}.jpg`, data: new Uint8Array(await rec.blob.arrayBuffer()) });
   }
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '_');
   return { blob: makeZip(files), name: `Audit_${a.code}_${stamp}.zip`, missing };
@@ -461,21 +670,32 @@ async function markExported() { ui.audit.exported = Date.now(); await dbPut('aud
 
 function rExport() {
   const a = ui.audit;
-  const nT = Object.values(a.t).filter(d => d.etat).length;
-  const nW = Object.keys(a.t).filter(r => rowStatus(+r) === 'warn').length;
+  const all = C.lists.L_Lots.flatMap(l => lotItems(l));
+  const todo = all.filter(it => !it.etat);
+  const warns = all.filter(it => itemStatus(it) === 'warn');
+  const { out, overflow, free } = allocate(a);
+  const nLines = out.reduce((s, x) => s + x.lines.length, 0);
   const nF = Object.values(a.f).filter(d => d.a).length;
+  const missSlots = SLOTS.filter(s => s.req && !a.rp[s.k]);
   const unsaved = !a.exported || a.updated > a.exported;
   const canShare = !!(navigator.canShare && window.File);
-  $('#main').innerHTML = `<div class="card"><h2>Bilan de saisie</h2>
-    <p>Composants évalués : <b>${nT}</b> · Lignes à vérifier : <b style="color:${nW ? 'var(--warn)' : 'inherit'}">${nW}</b><br>
-    Critères fonctionnels : <b>${nF} / ${C.fonctionnel.length}</b> · Champs visite / identification : <b>${Object.keys(a.v).length}</b> · Photos : <b>${a.ph.length}</b></p>
+  const link = it => `<li><a href="#" data-go="${esc(it.id)}" data-lot="${esc(it.lot)}">${esc(it.lot)} – ${esc(it.comp || 'composant')}${locText(it) ? ' (' + esc(locText(it)) + ')' : ''}</a>${itemIssues(it, groupSize(it)).length ? ' : ' + esc(itemIssues(it, groupSize(it)).join(', ')) : ''}</li>`;
+  $('#main').innerHTML = `<div class="card"><h2>Contrôle de complétude</h2>
+    <p>Éléments évalués : <b>${all.length - todo.length} / ${all.length}</b> · À vérifier : <b style="color:${warns.length ? 'var(--warn)' : 'inherit'}">${warns.length}</b><br>
+    Critères fonctionnels : <b>${nF} / ${C.fonctionnel.length}</b> · Photos du rapport : <b>${SLOTS.filter(s => s.req && a.rp[s.k]).length} / ${SLOTS.filter(s => s.req).length}</b> · Photos des désordres : <b>${a.ph.length}</b><br>
+    Lignes de la trame utilisées : <b>${nLines} / 184</b> (encore ${free._general} lignes communes libres)</p>
+    ${overflow.length ? `<div class="alert">⚠ ${overflow.length} constat(s) dépassent la capacité de la trame (4 lignes libres par lot + 20 communes). Ils seront recopiés en « Précisions » de la ligne principale, sans chiffrage : regroupez des éléments ou complétez au bureau.</div>` : ''}
+    ${warns.length ? `<details open><summary>À vérifier (${warns.length})</summary><ul>${warns.map(link).join('')}</ul></details>` : ''}
+    ${todo.length ? `<details><summary>Sans état (${todo.length})</summary><ul>${todo.map(link).join('')}</ul></details>` : ''}
+    ${missSlots.length ? `<p class="mut" style="color:var(--warn)">Photos du rapport manquantes : ${esc(missSlots.map(s => s.label).join(', '))}</p>` : ''}
     <p style="color:${unsaved ? 'var(--warn)' : 'var(--ok)'}">${unsaved ? '⚠ Des modifications n\'ont pas encore été exportées.' : '✓ Dernier export : ' + new Date(a.exported).toLocaleString('fr-FR')}</p></div>
-    <div class="card"><h2>Exporter</h2><p class="mut">Le ZIP contient les données (fichier d'import pour la trame + sauvegarde complète) et les photos nommées 1.jpg, 2.jpg… dans un dossier ${esc(a.code)}.</p>
+    <div class="card"><h2>Exporter</h2><p class="mut">Le ZIP contient les données (fichier d'import pour la trame + sauvegarde complète), les photos des désordres (1.jpg, 2.jpg…) et les photos du rapport.</p>
     <button type="button" class="btn big" id="bZip">⬇ Enregistrer le ZIP</button>
-    ${canShare ? '<button type="button" class="btn big sec" id="bShare">↗ Partager le ZIP (Fichiers, OneDrive, e-mail…)</button>' : ''}</div>
-    <div class="card"><h3>Au bureau</h3><ol class="mut"><li>Décompresser le ZIP ; copier le dossier ${esc(a.code)} dans le dossier racine des photos (onglet Paramètres).</li>
-    <li>Ouvrir une copie vierge de la trame, lancer la macro <b>ImporterSaisieTerrain</b> et choisir le fichier ${esc(a.code)}_import_trame.tsv.</li>
-    <li>Contrôler l'onglet État technique (colonne « Contrôle de saisie »), puis insérer les photos (macro AffImage).</li></ol></div>`;
+    ${canShare ? '<button type="button" class="btn big sec" id="bShare">↗ Partager le ZIP (OneDrive, Fichiers…)</button>' : ''}</div>
+    <div class="card"><h3>Au bureau</h3><ol class="mut"><li>Déposer le ZIP sur le PC (OneDrive de la mission).</li>
+    <li>Ouvrir la trame vierge, Alt+F8 › <b>ImporterLotZips</b>, sélectionner les ZIP : une trame remplie par bâtiment, photos comprises.</li>
+    <li>Contrôler la colonne « Contrôle de saisie » de l'état technique.</li></ol></div>`;
+  $('#main').querySelectorAll('[data-go]').forEach(x => x.onclick = ev => { ev.preventDefault(); ui.lot = x.dataset.lot; ui.focus = x.dataset.go; show('tech'); });
   $('#bZip').onclick = async () => {
     const { blob, name, missing } = await buildExport(a);
     const url = URL.createObjectURL(blob), l = document.createElement('a'); l.href = url; l.download = name;
@@ -493,21 +713,35 @@ function rExport() {
   };
 }
 
-/* ---------------- Restauration ---------------- */
+/* ---------------- Restauration (avec contrôle de structure) ---------------- */
+const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+function checkAudit(a) {
+  if (!a || typeof a !== 'object') throw new Error('Sauvegarde invalide');
+  if (!SAFE_ID.test(a.id) || !/^[A-Z0-9-]{1,20}$/.test(a.code)) throw new Error('Identifiant d\'audit invalide');
+  if (!Array.isArray(a.ph)) throw new Error('Liste de photos invalide');
+  a.ph.forEach(p => { if (!SAFE_ID.test(p.id) || !Number.isInteger(p.num) || p.num < 1 || p.num > 999) throw new Error('Photo invalide'); });
+  if (a.items) Object.values(a.items).forEach(it => { if (!SAFE_ID.test(it.id) || !Array.isArray(it.cts)) throw new Error('Élément invalide'); });
+  if (a.rp) Object.entries(a.rp).forEach(([k, r]) => { if (!SLOTS.some(s => s.k === k) || !SAFE_ID.test(r.id)) throw new Error('Photo du rapport invalide'); });
+  return a;
+}
 $('#fileZip').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
     const z = await readZip(f);
     const jn = Object.keys(z).find(n => n.endsWith('_sauvegarde.json'));
     if (!jn) throw new Error('Pas de fichier de sauvegarde dans ce ZIP');
-    const { audit: a } = JSON.parse(new TextDecoder().decode(z[jn]));
+    const a = migrate(checkAudit(JSON.parse(new TextDecoder().decode(z[jn])).audit));
     const ex = await dbGet('audits', a.id);
     if (ex && !confirm(`L'audit « ${a.libelle} » existe déjà sur cette tablette (modifié le ${new Date(ex.updated).toLocaleString('fr-FR')}). Le remplacer par la sauvegarde ?`)) return;
-    if (ex) for (const p of ex.ph) await dbDel('photos', p.id);
+    if (ex) { for (const p of ex.ph) await dbDel('photos', p.id); for (const r of Object.values(ex.rp || {})) await dbDel('photos', r.id); }
     let miss = 0;
     for (const p of a.ph) {
       const d = z[`${a.code}/${p.num}.jpg`];
       if (d) await dbPut('photos', { id: p.id, blob: new Blob([d], { type: 'image/jpeg' }) }); else miss++;
+    }
+    for (const [k, r] of Object.entries(a.rp)) {
+      const d = z[`${a.code}/rapport/${k}.jpg`];
+      if (d) await dbPut('photos', { id: r.id, blob: new Blob([d], { type: 'image/jpeg' }) }); else { delete a.rp[k]; miss++; }
     }
     await dbPut('audits', a);
     toast(`Audit restauré${miss ? ` (${miss} photo(s) absente(s) du ZIP)` : ''}`, 4000); home();

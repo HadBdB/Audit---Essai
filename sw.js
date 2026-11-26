@@ -1,7 +1,9 @@
-/* Cache hors ligne de l'application. Incrémenter VERSION à chaque mise à jour des fichiers. */
-const VERSION = 'audit-gray-v1';
+/* Cache hors ligne de Mortsauf. Incrémenter VERSION à chaque mise à jour des fichiers. */
+const VERSION = 'mortsauf-v2';
 const FILES = ['./', 'index.html', 'app.js', 'config.js', 'manifest.json', 'icon-192.png', 'icon-512.png'];
-self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
+self.addEventListener('install', e => {
+  e.waitUntil(caches.open(VERSION).then(c => Promise.all(FILES.map(f => c.add(f).catch(() => null)))).then(() => self.skipWaiting()));
+});
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
