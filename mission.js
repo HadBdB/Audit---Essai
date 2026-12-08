@@ -1,11 +1,16 @@
-/* Mortsauf – Extension « Mission » (Gray / PRAEMIA) – v2
+/* Mortsauf – Extension « Mission » (Gray / PRAEMIA) – v3
    Fichier additif : ne modifie ni app.js ni les audits Gray (base IndexedDB 'auditGray' non touchée).
-   Autonome : n'utilise aucune fonction interne de app.js (zip, compression, notifications embarqués ici). */
+   Autonome : n'utilise aucune fonction interne de app.js. */
 (function () {
   'use strict';
-  var VERSION = 'PRAEMIA v2';
+  var VERSION = 'PRAEMIA v3';
   var BDD = window.PRAEMIA_BDD || [];
-  var DOMAINES = ['Clos_couvert', 'Équipements_techniques', 'Second_œuvre', 'Aménagements_extérieurs'];
+  var DOMAINES = [
+    ['Clos_couvert', 'Clos et couvert'],
+    ['Équipements_techniques', 'Équipements techniques'],
+    ['Second_œuvre', 'Second œuvre'],
+    ['Aménagements_extérieurs', 'Aménagements extérieurs']
+  ];
   var ETATS = ['Très satisfaisant', 'Satisfaisant', 'Peu satisfaisant', 'Pas satisfaisant', 'Hors service', 'Non concerné'];
   var CRIT = [['', '—'], ['1', '1 – Haute'], ['2', '2 – Moyenne'], ['3', '3 – Faible']];
   var CATS = [
@@ -28,8 +33,27 @@
   var $ = function (s, el) { return (el || document).querySelector(s); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
   var opts = function (list, v) { return list.map(function (x) { var val = Array.isArray(x) ? x[0] : x, lab = Array.isArray(x) ? x[1] : x; return '<option value="' + esc(val) + '"' + (String(val) === String(v || '') ? ' selected' : '') + '>' + esc(lab) + '</option>'; }).join(''); };
+  var pretty = function (s) { return String(s || '').replace(/_/g, ' '); };
   var safe = function (s) { return String(s || 'SITE').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'SITE'; };
   function note(m, ms) { var d = document.createElement('div'); d.className = 'toast'; d.setAttribute('role', 'status'); d.textContent = m; document.body.appendChild(d); setTimeout(function () { d.remove(); }, ms || 3000); }
+
+  /* ---------- Styles propres à l'extension (préfixés p-) ---------- */
+  var css = document.createElement('style');
+  css.textContent =
+    '.p-dom{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}' +
+    '@media (max-width:760px){.p-dom{grid-template-columns:repeat(2,minmax(0,1fr))}}' +
+    '.p-col{border:1px solid var(--bd);border-radius:10px;padding:8px;background:var(--bg)}' +
+    '.p-col h3{font-size:14px;margin:2px 0 8px;color:var(--p2)}' +
+    '.p-sd{display:flex;justify-content:space-between;align-items:center;gap:6px;width:100%;margin:0 0 6px;padding:10px;border:1px solid var(--p2);border-radius:8px;background:var(--card);color:var(--txt);font-size:14px;text-align:left;cursor:pointer;min-height:44px}' +
+    '.p-sd:hover{background:var(--sel)}.p-sd:focus-visible{outline:3px solid var(--p2);outline-offset:1px}' +
+    '.p-sd b{min-width:24px;text-align:center;border-radius:10px;background:var(--p2);color:#fff;font-size:12px;padding:2px 6px}' +
+    '.p-sd b.z{background:var(--bd);color:var(--mut)}' +
+    '.p-path{font-size:13px;color:var(--mut);margin:-4px 0 6px}' +
+    '.p-brand{display:flex;align-items:center;gap:14px;margin:6px 0 14px}.p-brand img{width:56px;height:56px;border-radius:12px}' +
+    '.p-brand b{font-size:21px;display:block}.p-brand span{font-size:13px;color:var(--mut)}' +
+    '.p-flash{animation:pflash 1.2s ease-out}@keyframes pflash{from{box-shadow:0 0 0 4px var(--p2)}to{box-shadow:none}}' +
+    '@media (prefers-reduced-motion:reduce){.p-flash{animation:none}}';
+  document.head.appendChild(css);
 
   /* ---------- Stockage séparé ---------- */
   var db = null;
@@ -63,6 +87,32 @@
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden' && P.timer) flush(); });
   window.addEventListener('pagehide', function () { if (P.timer) flush(); });
 
+  /* ---------- Identité visuelle : reprise du logo et du nom de l'accueil existant ---------- */
+  var brand = { title: null, html: null };
+  function iconHref() { var l = document.querySelector('link[rel="apple-touch-icon"]') || document.querySelector('link[rel="icon"]'); return l ? l.getAttribute('href') : 'icon-192.png'; }
+  function captureBrand(main) {
+    // Titre du bandeau tel qu'affiché par l'accueil d'origine (ex. « Mortsauf »)
+    brand.title = $('#title') ? $('#title').textContent : 'Mortsauf';
+    // Bloc logo + nom : éléments placés en tête de #main, avant la première alerte / carte
+    var parts = [];
+    for (var n = main.firstElementChild; n; n = n.nextElementSibling) {
+      if (n.id === 'missionCard' || n.classList.contains('card') || n.classList.contains('alert')) break;
+      parts.push(n.outerHTML);
+    }
+    if (parts.length) brand.html = parts.join('');
+  }
+  function brandBlock() {
+    if (brand.html) return brand.html;
+    // Si le logo est déjà affiché hors de la zone principale, ne rien dupliquer
+    var outside = Array.prototype.some.call(document.querySelectorAll('body img'), function (i) { return !i.closest('#main') && !i.closest('.thumb'); });
+    if (outside) return '';
+    return '<div class="p-brand"><img src="' + esc(iconHref()) + '" alt=""><div><b>Mortsauf</b><span>Audit du patrimoine bâti – saisie terrain</span></div></div>';
+  }
+  function installHint() {
+    var standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+    return standalone ? '' : '<div class="alert">Pour un usage hors ligne fiable, installez l\'application sur l\'écran d\'accueil (Safari : Partager › Sur l\'écran d\'accueil ; Chrome : ⋮ › Installer l\'application).</div>';
+  }
+
   /* ---------- Barre d'onglets PRAEMIA (distincte de celle de Gray) ---------- */
   var nav = document.createElement('nav');
   nav.id = 'ptabs'; nav.className = 'hidden'; nav.setAttribute('aria-label', 'Sections PRAEMIA');
@@ -71,8 +121,7 @@
   (grayNav || $('header')).insertAdjacentElement('afterend', nav);
   nav.addEventListener('click', function (e) { var b = e.target.closest('[data-pt]'); if (b) show(b.dataset.pt); });
 
-  /* ---------- Carte « Mission » injectée sur l'accueil Gray ----------
-     Détection par observation de la page : fonctionne quelle que soit la version de app.js. */
+  /* ---------- Carte « Mission » injectée sur l'accueil Gray ---------- */
   function missionCard(value) {
     return '<div class="card" id="missionCard"><h2>Mission</h2><label class="f"><span>Choisir la mission</span>' +
       '<select id="missionSel"><option value="Gray"' + (value === 'Gray' ? ' selected' : '') + '>Gray – audit patrimonial (Mortsauf actuel)</option>' +
@@ -91,13 +140,14 @@
     for (var i = 0; i < hs.length; i++) if (/Nouvel audit/.test(hs[i].textContent) && !hs[i].closest('[data-praemia]')) return hs[i].closest('.card');
     return null;
   }
-  var pending = false; // PRAEMIA à afficher dès que l'accueil Gray a été rendu une première fois
+  var pending = false;
   function decorate() {
     var main = $('#main'); if (!main) return;
-    if (pending && isGrayHome(main)) { pending = false; praemiaHome(); return; }
+    var card = isGrayHome(main);
+    if (card) captureBrand(main);
+    if (pending && card) { pending = false; praemiaHome(); return; }
     if (P.on) return;
     nav.classList.add('hidden');
-    var card = isGrayHome(main);
     if (card && !$('#missionCard')) { card.insertAdjacentHTML('beforebegin', missionCard('Gray')); bindMission(); }
   }
   var main0 = $('#main');
@@ -105,9 +155,8 @@
 
   function grayHome() {
     P.on = false; P.audit = null; nav.classList.add('hidden');
-    var b = $('#bHome'); if (b && typeof b.onclick === 'function') b.onclick(); // accueil Gray d'origine
+    var b = $('#bHome'); if (b && typeof b.onclick === 'function') b.onclick();
   }
-  // Bouton ☰ : en PRAEMIA, retour à l'accueil PRAEMIA ; sinon comportement d'origine
   var bh = $('#bHome');
   if (bh) bh.addEventListener('click', function (e) {
     if (!P.on) return;
@@ -120,10 +169,10 @@
     P.on = true; P.audit = null;
     if (grayNav) grayNav.classList.add('hidden');
     nav.classList.add('hidden');
-    $('#title').textContent = 'Mortsauf – PRAEMIA'; $('#save').textContent = '';
+    $('#title').textContent = brand.title || 'Mortsauf'; $('#save').textContent = '';
     return all('audits').then(function (list) {
       list.sort(function (a, b) { return b.updated - a.updated; });
-      $('#main').innerHTML = '<div data-praemia>' + missionCard('PRAEMIA') +
+      $('#main').innerHTML = '<div data-praemia>' + brandBlock() + installHint() + missionCard('PRAEMIA') +
         '<div class="card"><h2>Nouvel audit PRAEMIA</h2>' +
         '<label class="f"><span>Code du site</span><input id="pCode" placeholder="ex. PSY008" autocomplete="off"></label>' +
         '<label class="f"><span>Nom du site</span><input id="pNom" placeholder="ex. Clinique Piétat – Barbazan-Debat" autocomplete="off"></label>' +
@@ -164,7 +213,7 @@
       P.on = true; P.audit = a;
       if (grayNav) grayNav.classList.add('hidden');
       nav.classList.remove('hidden');
-      $('#title').textContent = 'PRAEMIA – ' + a.code + ' – ' + a.nom;
+      $('#title').textContent = a.code + ' – ' + a.nom;
       show(P.tab);
     });
   }
@@ -185,14 +234,16 @@
     return m ? 'BDD matériel : unité ' + esc(m.u) + ' · vie théorique ' + esc(m.v) + ' ans · vie étendue ' + esc(m.ve) + ' ans · prix unitaire ' + esc(m.p) + ' €'
       : (r.type ? 'Type saisi librement (absent de la BDD matériel)' : 'Choisir un type d\'équipement');
   }
+  function domLabel(d) { for (var i = 0; i < DOMAINES.length; i++) if (DOMAINES[i][0] === d) return DOMAINES[i][1]; return pretty(d); }
   function rowCard(r, i) {
     var tl = types(r.domaine, r.sousDomaine), ph = rowPhotos(r);
     var inList = tl.some(function (x) { return x.t === r.type; });
     return '<div class="card row' + (r.etat ? ' done' : '') + '" data-r="' + esc(r.id) + '">' +
-      '<div class="audit"><h3>N° ' + (i + 1) + (r.type ? ' – ' + esc(r.type) : '') + '</h3><button type="button" class="btn sec" data-rdel>Retirer</button></div>' +
+      '<div class="audit"><h3>N° ' + (i + 1) + ' – ' + esc(r.type || pretty(r.sousDomaine) || 'Élément') + '</h3><button type="button" class="btn sec" data-rdel>Retirer</button></div>' +
+      '<div class="p-path">' + esc(domLabel(r.domaine)) + ' › ' + esc(pretty(r.sousDomaine)) + '</div>' +
       '<div class="grid">' +
       '<label class="f"><span>Domaine</span><select data-k="domaine"><option value="">— Choisir —</option>' + opts(DOMAINES, r.domaine) + '</select></label>' +
-      '<label class="f"><span>Sous domaine</span><select data-k="sousDomaine"><option value="">— Choisir —</option>' + opts(sousDomaines(r.domaine), r.sousDomaine) + '</select></label>' +
+      '<label class="f"><span>Sous domaine</span><select data-k="sousDomaine"><option value="">— Choisir —</option>' + opts(sousDomaines(r.domaine).map(function (s) { return [s, pretty(s)]; }), r.sousDomaine) + '</select></label>' +
       '<label class="f"><span>Type d\'équipement</span><select data-k="type"><option value="">— Choisir —</option>' + opts(tl.map(function (x) { return x.t; }), r.type) +
       (r.type && !inList ? '<option selected value="' + esc(r.type) + '">' + esc(r.type) + '</option>' : '') + '</select></label>' +
       '<label class="f"><span>Criticité</span><select data-k="criticite">' + opts(CRIT, r.criticite) + '</select></label>' +
@@ -213,23 +264,38 @@
       '<div class="thumbs">' + ph.map(thumb).join('') + '</div></div>';
   }
   function thumb(p) { return '<div class="thumb"><img data-pth="' + esc(p.id) + '" alt="' + esc(p.name) + '"><b>' + esc(p.n) + '</b><button type="button" data-pdel="' + esc(p.id) + '" aria-label="Supprimer la photo">✕</button></div>'; }
+  function picker() {
+    var a = P.audit;
+    return '<div class="p-dom" id="pPicker">' + DOMAINES.map(function (d) {
+      return '<div class="p-col"><h3>' + esc(d[1]) + '</h3>' + sousDomaines(d[0]).map(function (s) {
+        var n = a.rows.filter(function (r) { return r.domaine === d[0] && r.sousDomaine === s; }).length;
+        return '<button type="button" class="p-sd" data-add-d="' + esc(d[0]) + '" data-add-s="' + esc(s) + '" aria-label="Ajouter un élément ' + esc(pretty(s)) + ' (' + n + ' saisi(s))"><span>' + esc(pretty(s)) + '</span><b class="' + (n ? '' : 'z') + '">' + n + '</b></button>';
+      }).join('') + '</div>';
+    }).join('') + '</div>';
+  }
   function rEtat() {
     var a = P.audit;
-    $('#main').innerHTML = '<div data-praemia><div class="card"><h2>État technique</h2><p class="mut">Champs repris de la feuille « Etat technique » ; listes Domaine › Sous domaine › Type issues de la « BDD matériel » (' + BDD.length + ' références). Durées et prix sont affichés pour information, les calculs restent dans la trame.</p>' +
-      '<button type="button" class="btn big" id="pAdd">+ Ajouter un élément</button></div><div id="pRows">' + a.rows.map(rowCard).join('') + '</div>' +
-      (a.rows.length > 2 ? '<button type="button" class="btn big" id="pAdd2">+ Ajouter un élément</button>' : '') + '</div>';
-    var add = function () {
-      var last = a.rows[a.rows.length - 1] || {};
-      a.rows.push({ id: 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), domaine: last.domaine || '', sousDomaine: last.sousDomaine || '', type: '', criticite: '', marque: '', q: '', unite: '', site: last.site || a.code, bat: last.bat || '', etage: last.etage || '', local: '', annee: '', constat: '', etat: '', preco: '' });
-      touch(); rEtat();
-      var cards = $('#pRows').querySelectorAll('[data-r]'); if (cards.length) cards[cards.length - 1].scrollIntoView({ block: 'start' });
-    };
-    $('#pAdd').onclick = add; if ($('#pAdd2')) $('#pAdd2').onclick = add;
+    $('#main').innerHTML = '<div data-praemia><div class="card" id="pTop"><h2>État technique</h2><p class="mut">Touchez un sous-domaine pour ajouter un élément. Listes issues de la « BDD matériel » (' + BDD.length + ' références) ; durées et prix affichés pour information.</p>' +
+      picker() + '</div><div id="pRows">' + a.rows.map(rowCard).join('') + '</div>' +
+      (a.rows.length > 1 ? '<button type="button" class="btn big sec" id="pUp">↑ Ajouter un autre élément</button>' : '') + '</div>';
+    $('#pPicker').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-add-d]'); if (!b) return;
+      addRow(b.dataset.addD, b.dataset.addS);
+    });
+    if ($('#pUp')) $('#pUp').onclick = function () { $('#pTop').scrollIntoView({ block: 'start' }); };
     var rows = $('#pRows');
     rows.addEventListener('input', onField); rows.addEventListener('change', onField);
     rows.addEventListener('click', onRowClick);
     loadThumbs(rows);
   }
+  function addRow(d, s) {
+    var a = P.audit, last = a.rows[a.rows.length - 1] || {};
+    var r = { id: 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), domaine: d, sousDomaine: s, type: '', criticite: '', marque: '', q: '', unite: '', site: last.site || a.code, bat: last.bat || '', etage: last.etage || '', local: '', annee: '', constat: '', etat: '', preco: '' };
+    a.rows.push(r); touch(); rEtat();
+    var card = $('[data-r="' + r.id + '"]');
+    if (card) { card.classList.add('p-flash'); card.scrollIntoView({ block: 'start' }); var t = $('[data-k="type"]', card); if (t) t.focus({ preventScroll: true }); }
+  }
+  function refreshPicker() { var p = $('#pPicker'); if (!p) return; var d = document.createElement('div'); d.innerHTML = picker(); p.replaceWith(d.firstElementChild); $('#pPicker').addEventListener('click', function (e) { var b = e.target.closest('[data-add-d]'); if (b) addRow(b.dataset.addD, b.dataset.addS); }); }
   function onField(e) {
     var el = e.target.closest('[data-k]'), card = e.target.closest('[data-r]'); if (!el || !card) return;
     if (e.type === 'input' && el.tagName === 'SELECT') return;
@@ -241,7 +307,7 @@
     if (k === 'sousDomaine') { r.type = ''; }
     if (k === 'type') { var m = ref(r.type); if (m) { r.unite = m.u; r.domaine = m.d; r.sousDomaine = m.s; } }
     touch();
-    if (k === 'domaine' || k === 'sousDomaine' || k === 'type' || k === 'etat') redrawRow(r);
+    if (k === 'domaine' || k === 'sousDomaine' || k === 'type' || k === 'etat') { redrawRow(r); if (k !== 'etat') refreshPicker(); }
   }
   function redrawRow(r) {
     var card = $('[data-r="' + r.id + '"]'); if (!card) return;
@@ -314,7 +380,7 @@
       get('photos', id).then(function (rec) { if (rec) { P.urls.set(id, URL.createObjectURL(rec.blob)); img.src = P.urls.get(id); } });
     });
   }
-  function rowLabel(rowId) { var i = P.audit.rows.findIndex(function (x) { return x.id === rowId; }); return i < 0 ? 'élément retiré' : 'N° ' + (i + 1) + ' – ' + (P.audit.rows[i].type || 'sans type'); }
+  function rowLabel(rowId) { var i = P.audit.rows.findIndex(function (x) { return x.id === rowId; }); return i < 0 ? 'élément retiré' : 'N° ' + (i + 1) + ' – ' + (P.audit.rows[i].type || pretty(P.audit.rows[i].sousDomaine) || 'sans type'); }
   function rPhotos() {
     var a = P.audit;
     var html = '<div data-praemia><div class="card"><h2>Photos</h2><p class="mut">Choisissez le sujet avant la prise de vue : la photo est nommée et rangée dans le dossier correspondant. Les photos de désordre se prennent depuis l\'onglet État technique.</p><div class="grid">' +
@@ -338,7 +404,7 @@
     loadThumbs(m);
   }
 
-  /* ---------- Export ZIP ---------- */
+  /* ---------- Export / restauration ZIP ---------- */
   var CRC = (function () { var t = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
   function crc32(u) { var c = 0xFFFFFFFF; for (var i = 0; i < u.length; i++) c = CRC[(c ^ u[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
   function makeZip(files) {
@@ -390,7 +456,7 @@
     files.push({ name: root + '/' + root + '_PRAEMIA_photos.csv', data: enc.encode(csv([['Dossier', 'Fichier', 'Élément lié', 'Commentaire', 'Date']].concat(a.ph.map(function (p) {
       return [catInfo(p.cat)[2], p.name, p.row ? rowLabel(p.row) : '', p.com, new Date(p.ts).toLocaleString('fr-FR')];
     })))) });
-    files.push({ name: root + '/' + root + '_PRAEMIA_sauvegarde.json', data: enc.encode(JSON.stringify({ app: 'mortsauf-praemia', version: 2, audit: a }, null, 1)) });
+    files.push({ name: root + '/' + root + '_PRAEMIA_sauvegarde.json', data: enc.encode(JSON.stringify({ app: 'mortsauf-praemia', version: 3, audit: a }, null, 1)) });
     var chain = Promise.resolve();
     CATS.concat([DES]).forEach(function (c) {
       var ph = a.ph.filter(function (p) { return p.cat === c[0]; });
@@ -463,10 +529,11 @@
   /* ---------- Démarrage ---------- */
   var last = 'Gray'; try { last = localStorage.getItem('mortsaufMission') || 'Gray'; } catch (e) { /* ignoré */ }
   ready.then(function () {
+    var m = $('#main');
+    if (m && isGrayHome(m)) captureBrand(m);
     if (last !== 'PRAEMIA') return decorate();
-    if ($('#main') && isGrayHome($('#main'))) return praemiaHome();
+    if (m && isGrayHome(m)) return praemiaHome();
     pending = true; setTimeout(function () { if (pending) { pending = false; praemiaHome(); } }, 2500);
-  })
-    .catch(function (e) { note('Stockage PRAEMIA indisponible : ' + e.message, 6000); });
+  }).catch(function (e) { note('Stockage PRAEMIA indisponible : ' + e.message, 6000); });
   window.MORTSAUF_MISSION = VERSION;
 })();
