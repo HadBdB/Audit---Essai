@@ -1,6 +1,6 @@
 /* Cache hors ligne de Mortsauf. Incrémenter VERSION à chaque mise à jour des fichiers. */
-const VERSION = 'mortsauf-v2';
-const FILES = ['./', 'index.html', 'app.js', 'config.js', 'manifest.json', 'icon-192.png', 'icon-512.png'];
+const VERSION = 'mortsauf-v3';
+const FILES = ['./', 'index.html', 'app.js', 'config.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'praemia_catalogue.js', 'mission.js'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => Promise.all(FILES.map(f => c.add(f).catch(() => null)))).then(() => self.skipWaiting()));
 });
