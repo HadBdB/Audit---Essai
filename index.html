@@ -3,16 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="robots" content="noindex, nofollow">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" content="#1f4e79">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Mortsauf">
+<meta name="apple-mobile-web-app-title" content="Audit Gray">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="icon" href="icon-192.png">
-<title>Mortsauf – audit patrimoine</title>
+<title>Audit patrimoine – saisie terrain</title>
 <style>
 :root{--p:#1f4e79;--p2:#2e75b6;--bg:#f3f5f8;--card:#fff;--txt:#1b1f24;--mut:#5d6773;--bd:#d5dbe3;--ok:#2e7d32;--warn:#c77700;--err:#c62828;--sel:#e3eefa}
 @media (prefers-color-scheme:dark){:root{--bg:#14181d;--card:#1e242b;--txt:#e8ecf0;--mut:#9aa5b1;--bd:#36404b;--sel:#22364d}}
@@ -28,14 +26,15 @@ nav button.on{color:var(--p2);border-color:var(--p2);font-weight:600}
 main{padding:12px;max-width:1000px;margin:0 auto;padding-bottom:90px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-bottom:12px}
 h2{font-size:18px;margin:6px 0 10px}h3{font-size:16px;margin:4px 0 8px}
-label.f,div.f{display:block;margin:10px 0}
-label.f>span,.lbl{display:block;font-size:13px;color:var(--mut);margin-bottom:4px}
+label.f{display:block;margin:10px 0}
+label.f>span{display:block;font-size:13px;color:var(--mut);margin-bottom:4px}
 input,select,textarea{width:100%;font-size:16px;padding:10px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--txt)}
-textarea{min-height:60px;resize:vertical}
+textarea{min-height:70px;resize:vertical}
 .filled{border-color:var(--p2);background:var(--sel)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:0 14px}
 .btn{display:inline-block;border:0;border-radius:10px;padding:12px 16px;font-size:16px;background:var(--p2);color:#fff;margin:4px 4px 4px 0}
 .btn.sec{background:transparent;color:var(--p2);border:1px solid var(--p2)}
+.btn.danger{background:var(--err)}
 .btn.big{width:100%;padding:16px;font-size:17px}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
 .chip{border:1px solid var(--bd);background:var(--card);color:var(--txt);border-radius:18px;padding:8px 12px;font-size:14px}
@@ -47,12 +46,7 @@ textarea{min-height:60px;resize:vertical}
 .badge{font-size:12px;border-radius:10px;padding:3px 8px;background:var(--sel);color:var(--p2);white-space:nowrap}
 .row{border-left:4px solid var(--bd)}
 .row.done{border-left-color:var(--ok)}.row.warn{border-left-color:var(--warn)}
-.row.dup{margin-left:18px}
-.row.flash{box-shadow:0 0 0 3px #f0a020}
-.hd{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
-.ct{display:flex;gap:8px;align-items:flex-start;justify-content:space-between;background:var(--sel);border-radius:8px;padding:8px;margin-bottom:6px}
-.ct .x{border:0;background:none;color:var(--err);font-size:18px;padding:2px 6px}
-.acts{margin-top:6px}
+.auto{font-size:13px;background:var(--sel);border-radius:8px;padding:8px;margin-top:8px}
 .mut{color:var(--mut);font-size:13px}
 .alert{border-radius:10px;padding:10px 12px;margin-bottom:12px;background:#fff3cd;color:#664d03;border:1px solid #ffe69c}
 @media (prefers-color-scheme:dark){.alert{background:#3b2f0a;color:#ffe69c;border-color:#6b5310}}
@@ -61,11 +55,6 @@ textarea{min-height:60px;resize:vertical}
 .thumb img{width:96px;height:96px;object-fit:cover;border-radius:8px;display:block}
 .thumb b{position:absolute;top:4px;left:4px;background:rgba(0,0,0,.65);color:#fff;font-size:12px;border-radius:6px;padding:1px 6px}
 .thumb button{position:absolute;top:2px;right:2px;border:0;border-radius:50%;width:26px;height:26px;background:rgba(198,40,40,.9);color:#fff}
-.slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
-.slot{margin:0;border-left:4px solid var(--warn)}.slot.done{border-left-color:var(--ok)}.slot.opt{border-left-color:var(--bd)}
-.sp{height:150px;display:flex;align-items:center;justify-content:center;background:var(--bg);border-radius:8px;margin:8px 0;overflow:hidden}
-.sp img{width:100%;height:100%;object-fit:cover}
-.brand{display:flex;gap:12px;align-items:center;margin:4px 0 14px}.brand img{width:56px;height:56px;border-radius:12px}.brand b{font-size:22px}
 details summary{cursor:pointer;padding:8px 0;color:var(--p2)}
 .audit{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .hidden{display:none!important}
@@ -76,7 +65,7 @@ details summary{cursor:pointer;padding:8px 0;color:var(--p2)}
 <body>
 <header>
   <button id="bHome" type="button" aria-label="Accueil">☰</button>
-  <h1 id="title">Mortsauf</h1>
+  <h1 id="title">Audit patrimoine – Ville de Gray</h1>
   <span id="save" aria-live="polite"></span>
 </header>
 <nav id="tabs" class="hidden" aria-label="Sections">
@@ -84,7 +73,6 @@ details summary{cursor:pointer;padding:8px 0;color:var(--p2)}
   <button type="button" data-t="ident">Identification</button>
   <button type="button" data-t="fonct">Fonctionnel</button>
   <button type="button" data-t="tech">Technique</button>
-  <button type="button" data-t="rapport">Rapport</button>
   <button type="button" data-t="photos">Photos</button>
   <button type="button" data-t="export">Export</button>
 </nav>
@@ -94,5 +82,7 @@ details summary{cursor:pointer;padding:8px 0;color:var(--p2)}
 <input type="file" id="fileZip" accept=".zip,application/zip" class="hidden">
 <script src="config.js"></script>
 <script src="app.js"></script>
+  <script src="praemia_catalogue.js"></script>
+  <script src="mission.js"></script>
 </body>
 </html>
