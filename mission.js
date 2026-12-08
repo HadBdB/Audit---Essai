@@ -1,35 +1,472 @@
-/* Extension additive Mortsauf : aucune modification du moteur Gray. */
-(function(){'use strict';
-const P=window.PRAEMIA_CATALOGUE||{catalogue:[],sousDomaines:{}};
-const categories=[['clos_et_couverts','Clos et couverts'],['exterieur','Extérieur'],['chambres','Chambres'],['equipements','Équipements'],['salles_de_bain','Salles de bain'],['communs','Communs']];
-const escP=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const safe=s=>String(s||'SITE').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,60);
-const $p=s=>document.querySelector(s);let mode='Gray',audit=null,tab='etat',photoTarget=null,db=null,saveTimer;
-const dbReady=new Promise((ok,no)=>{const r=indexedDB.open('mortsaufPraemiaV1',1);r.onupgradeneeded=()=>{r.result.createObjectStore('audits',{keyPath:'id'});r.result.createObjectStore('photos',{keyPath:'id'})};r.onsuccess=()=>{db=r.result;ok()};r.onerror=()=>no(r.error)});
-async function store(name,method,value){await dbReady;return new Promise((ok,no)=>{const tx=db.transaction(name,method==='get'||method==='getAll'?'readonly':'readwrite');const req=tx.objectStore(name)[method](...(method==='getAll'?[]:[value]));req.onsuccess=()=>ok(req.result);req.onerror=()=>no(req.error)})}
-function save(){if(!audit)return;audit.updated=Date.now();$p('#save').textContent='…';clearTimeout(saveTimer);saveTimer=setTimeout(flush,250)}
-async function flush(){clearTimeout(saveTimer);if(audit){await store('audits','put',audit);$p('#save').textContent='✓ Enregistré'}}
-function missionSelector(){const host=$p('#main');if(!host)return;const div=document.createElement('div');div.className='card';div.id='missionChooser';div.innerHTML='<h2>Mission</h2><label class="f"><span>Choisir la mission</span><select id="missionSelect"><option value="Gray">Gray</option><option value="PRAEMIA">PRAEMIA</option></select></label>';const first=host.querySelector('.card');if(first)first.before(div);else host.prepend(div);$p('#missionSelect').value=mode;$p('#missionSelect').onchange=e=>{mode=e.target.value;if(mode==='PRAEMIA')praemiaHome();else home()}}
-const originalHome=home;
-const grayTabs=$p('#tabs').innerHTML;
-const grayTitle=$p('#title').textContent;
-$p('#bHome').onclick=()=>home();
-home=async function(){if(audit)await flush();audit=null;mode='Gray';$p('#tabs').innerHTML=grayTabs;$p('#tabs').onclick=null;await originalHome();$p('#title').textContent=grayTitle;missionSelector()};
-async function praemiaHome(){await dbReady;await flush();audit=null;$p('#tabs').classList.add('hidden');$p('#title').textContent='Mortsauf · PRAEMIA';$p('#save').textContent='';const audits=(await store('audits','getAll')).sort((a,b)=>b.updated-a.updated);$p('#main').innerHTML=`<div class="card"><h2>Mission</h2><label class="f"><span>Choisir la mission</span><select id="missionSelect"><option>Gray</option><option selected>PRAEMIA</option></select></label></div><div class="card"><h2>Nouvel audit PRAEMIA</h2><label class="f"><span>Code du site</span><input id="pCode" placeholder="PSY008"></label><label class="f"><span>Nom du site</span><input id="pName" placeholder="Clinique Piétat"></label><button type="button" class="btn big" id="pNew">Créer l'audit</button></div><div class="card"><h2>Audits PRAEMIA sur cette tablette (${audits.length})</h2>${audits.map(a=>`<div class="card audit"><div><b>${escP(a.nom)}</b><div class="mut">${escP(a.code)} · ${a.rows.length} éléments · ${a.photos.length} photos</div><div class="mut">${a.exported>=a.updated?'✓ Exporté':'⚠ Modifications non exportées'}</div></div><div><button type="button" class="btn" data-openp="${escP(a.id)}">Ouvrir</button><button type="button" class="btn sec" data-delp="${escP(a.id)}">🗑</button></div></div>`).join('')||'<p class="mut">Aucun audit PRAEMIA.</p>'}</div><div class="card"><h2>Restaurer un audit PRAEMIA</h2><input id="pRestore" type="file" accept=".zip,application/zip"></div>`;$p('#missionSelect').onchange=()=>{mode='Gray';home()};$p('#pNew').onclick=async()=>{const code=$p('#pCode').value.trim(),nom=$p('#pName').value.trim();if(!code||!nom)return toast('Renseigner le code et le nom du site');audit={id:'praemia-'+Date.now(),code,nom,created:Date.now(),updated:Date.now(),exported:0,rows:[],photos:[],nextNum:1};await flush();openPraemia(audit.id)};hostActions();}
-function hostActions(){document.querySelectorAll('[data-openp]').forEach(b=>b.onclick=()=>openPraemia(b.dataset.openp));document.querySelectorAll('[data-delp]').forEach(b=>b.onclick=async()=>{const a=await store('audits','get',b.dataset.delp);if(!confirm('Supprimer cet audit PRAEMIA et ses photos ?'))return;for(const p of a.photos)await store('photos','delete',p.id);await store('audits','delete',a.id);praemiaHome()});$p('#pRestore').onchange=restore}
-async function openPraemia(id){audit=await store('audits','get',id);if(!audit)return praemiaHome();$p('#title').textContent='PRAEMIA · '+audit.nom;$p('#tabs').classList.remove('hidden');$p('#tabs').innerHTML='<button type="button" data-p="etat">État technique</button><button type="button" data-p="photos">Photos</button><button type="button" data-p="export">Export</button>';$p('#tabs').onclick=e=>{const b=e.target.closest('[data-p]');if(b)render(b.dataset.p)};render(tab)}
-function render(t){tab=t;document.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===t));({etat:renderEtat,photos:renderPhotos,export:renderExport})[t]();window.scrollTo(0,0)}
-const domains=['Clos_couvert','Aménagements_extérieurs','Équipements_techniques','Second_œuvre'];const etats=['Très satisfaisant','Satisfaisant','Peu satisfaisant','Pas satisfaisant','Hors service','Non concerné'];const criticites=['','1','2','3'];const choices=(arr,v)=>arr.map(x=>`<option value="${escP(x)}" ${String(x)===String(v)?'selected':''}>${escP(x)}</option>`).join('');
-function rowHtml(r,i){const ds=Object.values(P.sousDomaines).flat().filter(x=>!['Sous Domaine','Clos et couvert','Aménagements extérieurs','Identification','Identification22','ASC','CFO / CFA','CVC / ECS','EXT','FAC','MEX','PIE','SOE'].includes(x));const ph=audit.photos.filter(p=>p.rowId===r.id);return `<div class="card" data-row="${escP(r.id)}"><div style="display:flex;justify-content:space-between"><h3>Élément ${i+1}</h3><button type="button" class="btn sec" data-remove="${escP(r.id)}">Retirer</button></div><div class="grid"><label class="f"><span>Domaine</span><select data-k="domaine"><option value="">—</option>${choices(domains,r.domaine)}</select></label><label class="f"><span>Sous-domaine</span><input data-k="sousDomaine" list="pSous" value="${escP(r.sousDomaine)}"></label><label class="f"><span>Type d'équipement (BDD matériel)</span><input data-k="type" list="pTypes" value="${escP(r.type)}"></label><label class="f"><span>Criticité</span><select data-k="criticite">${choices(criticites,r.criticite)}</select></label><label class="f"><span>Marque, modèle et caractéristiques</span><input data-k="marque" value="${escP(r.marque)}"></label><label class="f"><span>Quantité</span><input data-k="quantite" type="number" min="0" step="any" value="${escP(r.quantite)}"></label><label class="f"><span>Unité</span><input data-k="unite" value="${escP(r.unite)}"></label><label class="f"><span>Site</span><input data-k="site" value="${escP(r.site)}"></label><label class="f"><span>Bâtiment</span><input data-k="batiment" value="${escP(r.batiment)}"></label><label class="f"><span>Étage</span><input data-k="etage" value="${escP(r.etage)}"></label><label class="f"><span>Local</span><input data-k="local" value="${escP(r.local)}"></label><label class="f"><span>Année de mise en service</span><input data-k="annee" type="number" min="1800" max="2200" value="${escP(r.annee)}"></label><label class="f"><span>État</span><select data-k="etat"><option value="">—</option>${choices(etats,r.etat)}</select></label></div><label class="f"><span>Constat / Désordre</span><textarea data-k="desordre">${escP(r.desordre)}</textarea></label><label class="f"><span>Préconisation travaux</span><textarea data-k="preconisation">${escP(r.preconisation)}</textarea></label><div class="mut" data-meta="${escP(r.id)}">${metaText(r)}</div><button type="button" class="btn sec" data-photo-dis="${escP(r.id)}">📷 Photo désordre (${ph.length})</button><div class="thumbs">${ph.map(p=>`<div class="thumb"><img data-thumbp="${escP(p.id)}" alt="Photo désordre"><button type="button" data-rmph="${escP(p.id)}">✕</button></div>`).join('')}</div></div>`}
-function metaText(r){const m=P.catalogue.find(x=>x.type===r.type);return m?`BDD matériel : unité ${escP(m.unite)} · durée théorique ${escP(m.vie)} ans · durée étendue ${escP(m.vieEtendue)} ans · prix indicatif ${escP(m.prix)} €`:'Type libre ou non identifié dans la BDD matériel'}
-function renderEtat(){const sous=[...new Set(Object.values(P.sousDomaines).flat())].filter(x=>x.length>3);$p('#main').innerHTML=`<div class="card"><h2>État technique · ${escP(audit.nom)}</h2><p class="mut">Champs repris de l'onglet État technique et références de la BDD matériel du classeur PRAEMIA. Les ratios sont informatifs et ne constituent pas un chiffrage automatique.</p><button type="button" class="btn big" id="pAdd">+ Ajouter un élément technique</button><p class="mut">${audit.rows.length} élément(s) saisi(s)</p></div><datalist id="pTypes">${P.catalogue.map(x=>`<option value="${escP(x.type)}">`).join('')}</datalist><datalist id="pSous">${sous.map(x=>`<option value="${escP(x)}">`).join('')}</datalist><div id="pRows">${audit.rows.map(rowHtml).join('')}</div><input type="file" id="pCamera" accept="image/*" capture="environment" class="hidden">`;$p('#pAdd').onclick=()=>{audit.rows.push({id:'r'+Date.now()+Math.random().toString(36).slice(2),domaine:'',sousDomaine:'',type:'',criticite:'',marque:'',quantite:'',unite:'',site:audit.code,batiment:'',etage:'',local:'',annee:'',desordre:'',etat:'',preconisation:''});save();renderEtat()};$p('#pRows').oninput=e=>{const f=e.target.closest('[data-k]'),el=e.target.closest('[data-row]');if(!f||!el)return;const r=audit.rows.find(x=>x.id===el.dataset.row);r[f.dataset.k]=f.value;if(f.dataset.k==='type'){const m=P.catalogue.find(x=>x.type===f.value);if(m){r.unite=m.unite;if(m.domaine)r.domaine=m.domaine;if(m.sousDomaine)r.sousDomaine=m.sousDomaine;const u=el.querySelector('[data-k="unite"]');if(u)u.value=r.unite;const d=el.querySelector('[data-k="domaine"]');if(d)d.value=r.domaine;const s=el.querySelector('[data-k="sousDomaine"]');if(s)s.value=r.sousDomaine}el.querySelector('[data-meta]').innerHTML=metaText(r)}save()};$p('#pRows').onchange=e=>{if(e.target.matches('select'))e.target.dispatchEvent(new Event('input',{bubbles:true}))};$p('#pRows').onclick=async e=>{const rm=e.target.closest('[data-remove]');if(rm){if(!confirm('Retirer cet élément et ses photos de désordre ?'))return;const r=rm.dataset.remove;for(const p of audit.photos.filter(p=>p.rowId===r))await store('photos','delete',p.id);audit.photos=audit.photos.filter(p=>p.rowId!==r);audit.rows=audit.rows.filter(x=>x.id!==r);save();renderEtat()}const cam=e.target.closest('[data-photo-dis]');if(cam){photoTarget={category:'photos_desordres',rowId:cam.dataset.photoDis};$p('#pCamera').click()}const ph=e.target.closest('[data-rmph]');if(ph)await removePhoto(ph.dataset.rmph)};$p('#pCamera').onchange=async e=>{await addPhotos([...e.target.files],photoTarget);e.target.value='';renderEtat()};loadThumbs()}
-async function addPhotos(files,target){for(const file of files){try{const blob=await compress(file);const num=audit.nextNum++;const id=audit.id+'-photo-'+num;const name=`${safe(audit.code)}_${target.category}_${String(num).padStart(4,'0')}.jpg`;await store('photos','put',{id,blob});audit.photos.push({id,num,name,category:target.category,rowId:target.rowId||null,comment:'',ts:Date.now()})}catch(e){toast('Photo impossible : '+e.message)}}await flush()}
-async function removePhoto(id){if(!confirm('Supprimer cette photo ?'))return;audit.photos=audit.photos.filter(p=>p.id!==id);await store('photos','delete',id);save();render(tab)}
-async function loadThumbs(){for(const img of document.querySelectorAll('[data-thumbp]')){const r=await store('photos','get',img.dataset.thumbp);if(r){const url=URL.createObjectURL(r.blob);img.src=url;img.onload=()=>URL.revokeObjectURL(url)}}}
-function renderPhotos(){const photos=audit.photos.filter(p=>p.category!=='photos_desordres');$p('#main').innerHTML=`<div class="card"><h2>Photos · ${escP(audit.nom)}</h2><p class="mut">Choisissez la catégorie avant la prise de vue. Les photos de désordre se prennent directement sur chaque élément de l'État technique.</p><div class="grid">${categories.map(([id,label])=>`<div class="card"><h3>${escP(label)} (${photos.filter(p=>p.category===id).length})</h3><button type="button" class="btn" data-camera="${id}">📷 Prendre une photo</button><button type="button" class="btn sec" data-gallery="${id}">🖼 Galerie</button></div>`).join('')}</div></div><div class="card"><h3>Photos enregistrées (${photos.length})</h3>${photos.map(p=>`<div class="card"><div class="mut">${escP(p.category)} / ${escP(p.name)}</div><div class="thumbs"><div class="thumb"><img data-thumbp="${escP(p.id)}" alt="Photo"><button type="button" data-rmph="${escP(p.id)}">✕</button></div></div><input data-pcomment="${escP(p.id)}" placeholder="Commentaire" value="${escP(p.comment)}"></div>`).join('')}</div><input id="pCamera" type="file" accept="image/*" capture="environment" class="hidden"><input id="pGallery" type="file" accept="image/*" multiple class="hidden">`;document.querySelectorAll('[data-camera],[data-gallery]').forEach(b=>b.onclick=()=>{photoTarget={category:b.dataset.camera||b.dataset.gallery};$p(b.dataset.camera?'#pCamera':'#pGallery').click()});['#pCamera','#pGallery'].forEach(sel=>$p(sel).onchange=async e=>{await addPhotos([...e.target.files],photoTarget);e.target.value='';renderPhotos()});document.querySelectorAll('[data-rmph]').forEach(b=>b.onclick=()=>removePhoto(b.dataset.rmph));document.querySelectorAll('[data-pcomment]').forEach(i=>i.oninput=()=>{audit.photos.find(p=>p.id===i.dataset.pcomment).comment=i.value;save()});loadThumbs()}
-function csv(rows){return '\ufeff'+rows.map(r=>r.map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(';')).join('\r\n')}
-async function exportZip(){await flush();const enc=new TextEncoder(),files=[];const add=(name,data)=>files.push({name,data:enc.encode(data)});add(`${safe(audit.code)}_praemia_sauvegarde.json`,JSON.stringify({app:'mortsauf-praemia',version:1,audit},null,2));const cols=['domaine','sousDomaine','type','criticite','marque','quantite','unite','site','batiment','etage','local','annee','desordre','etat','preconisation'];add('etat_technique.csv',csv([cols,...audit.rows.map(r=>cols.map(k=>r[k]))]));add('photos_manifest.csv',csv([['Dossier','Nom','Élément lié','Commentaire','Date'],...audit.photos.map(p=>[p.category,p.name,p.rowId||'',p.comment,new Date(p.ts).toISOString()])]));for(const [id] of [...categories,['photos_desordres']])add(id+'/.keep','');const missing=[];for(const p of audit.photos){const rec=await store('photos','get',p.id);if(rec)files.push({name:p.category+'/'+p.name,data:new Uint8Array(await rec.blob.arrayBuffer())});else missing.push(p.name)}if(missing.length)throw Error('Photos manquantes : '+missing.join(', '));const blob=makeZip(files),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`PRAEMIA_${safe(audit.code)}_${new Date().toISOString().slice(0,10)}.zip`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);audit.exported=Date.now();await store('audits','put',audit);toast('ZIP PRAEMIA préparé : vérifier le téléchargement');renderExport()}
-function renderExport(){$p('#main').innerHTML=`<div class="card"><h2>Export PRAEMIA</h2><p>${audit.rows.length} éléments techniques · ${audit.photos.filter(p=>p.category==='photos_desordres').length} photos désordres · ${audit.photos.filter(p=>p.category!=='photos_desordres').length} photos générales</p><p class="mut">Le ZIP contient les données en JSON et CSV, un manifeste et les dossiers clos_et_couverts, exterieur, chambres, equipements, salles_de_bain, communs et photos_desordres.</p><button class="btn big" id="pZip">⬇ Télécharger le ZIP</button><p class="mut">Ce ZIP est distinct du format d'import Gray. La macro Excel PRAEMIA n'est pas fournie.</p></div>`;$p('#pZip').onclick=()=>exportZip().catch(e=>toast('Export impossible : '+e.message,6000))}
-async function restore(e){const file=e.target.files[0];e.target.value='';if(!file)return;try{const z=await readZip(file),name=Object.keys(z).find(n=>n.endsWith('_praemia_sauvegarde.json'));if(!name)throw Error('Sauvegarde PRAEMIA introuvable');const obj=JSON.parse(new TextDecoder().decode(z[name]));if(obj.app!=='mortsauf-praemia'||!obj.audit?.id)throw Error('Format invalide');const a=obj.audit,ex=await store('audits','get',a.id);if(ex&&!confirm('Remplacer cet audit PRAEMIA existant ?'))return;for(const p of a.photos){const bytes=z[p.category+'/'+p.name];if(!bytes)throw Error('Photo absente du ZIP : '+p.name)}if(ex)for(const p of ex.photos)await store('photos','delete',p.id);for(const p of a.photos)await store('photos','put',{id:p.id,blob:new Blob([z[p.category+'/'+p.name]],{type:'image/jpeg'})});await store('audits','put',a);toast('Audit PRAEMIA restauré');praemiaHome()}catch(err){toast('Restauration impossible : '+err.message,6000)}}
-window.addEventListener('pagehide',()=>{if(saveTimer)flush()});
+/* Mortsauf – Extension « Mission » (Gray / PRAEMIA) – v2
+   Fichier additif : ne modifie ni app.js ni les audits Gray (base IndexedDB 'auditGray' non touchée).
+   Autonome : n'utilise aucune fonction interne de app.js (zip, compression, notifications embarqués ici). */
+(function () {
+  'use strict';
+  var VERSION = 'PRAEMIA v2';
+  var BDD = window.PRAEMIA_BDD || [];
+  var DOMAINES = ['Clos_couvert', 'Équipements_techniques', 'Second_œuvre', 'Aménagements_extérieurs'];
+  var ETATS = ['Très satisfaisant', 'Satisfaisant', 'Peu satisfaisant', 'Pas satisfaisant', 'Hors service', 'Non concerné'];
+  var CRIT = [['', '—'], ['1', '1 – Haute'], ['2', '2 – Moyenne'], ['3', '3 – Faible']];
+  var CATS = [
+    ['clos', 'Clos et couverts', 'Clos_et_couverts'],
+    ['ext', 'Extérieur', 'Exterieur'],
+    ['ch', 'Chambres', 'Chambres'],
+    ['eq', 'Équipements', 'Equipements'],
+    ['sdb', 'Salles de bain', 'Salles_de_bain'],
+    ['com', 'Communs', 'Communs']
+  ];
+  var DES = ['des', 'Photos désordres', 'Photos_desordres'];
+  var FIELDS = [ // [clé, en-tête de la feuille Etat technique, colonne]
+    ['domaine', 'Domaine', 'B'], ['sousDomaine', 'Sous domaine', 'C'], ['type', "Type d'équipement", 'D'],
+    ['criticite', 'Criticité', 'E'], ['marque', 'Marque, modèle et caractéristique', 'F'], ['q', 'Q', 'G'],
+    ['unite', 'Unité', 'H'], ['site', 'Site', 'I'], ['bat', 'Bat.', 'J'], ['etage', 'Étage', 'K'],
+    ['local', 'Local', 'L'], ['annee', 'Année de mise en service', 'M'], ['constat', 'Constat / Désordre', 'N'],
+    ['photo', 'Photo', 'O'], ['etat', 'État', 'P'], ['preco', 'Préconisation TRAVAUX', 'Q']
+  ];
+
+  var $ = function (s, el) { return (el || document).querySelector(s); };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var opts = function (list, v) { return list.map(function (x) { var val = Array.isArray(x) ? x[0] : x, lab = Array.isArray(x) ? x[1] : x; return '<option value="' + esc(val) + '"' + (String(val) === String(v || '') ? ' selected' : '') + '>' + esc(lab) + '</option>'; }).join(''); };
+  var safe = function (s) { return String(s || 'SITE').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'SITE'; };
+  function note(m, ms) { var d = document.createElement('div'); d.className = 'toast'; d.setAttribute('role', 'status'); d.textContent = m; document.body.appendChild(d); setTimeout(function () { d.remove(); }, ms || 3000); }
+
+  /* ---------- Stockage séparé ---------- */
+  var db = null;
+  var ready = new Promise(function (ok, ko) {
+    var r = indexedDB.open('mortsaufPraemia', 1);
+    r.onupgradeneeded = function () { r.result.createObjectStore('audits', { keyPath: 'id' }); r.result.createObjectStore('photos', { keyPath: 'id' }); };
+    r.onsuccess = function () { db = r.result; ok(); };
+    r.onerror = function () { ko(r.error); };
+  });
+  function st(store, mode, fn) {
+    return ready.then(function () {
+      return new Promise(function (ok, ko) {
+        var t = db.transaction(store, mode), q = fn(t.objectStore(store));
+        t.oncomplete = function () { ok(q && q.result); }; t.onerror = function () { ko(t.error); }; t.onabort = function () { ko(t.error); };
+      });
+    });
+  }
+  var all = function (s) { return st(s, 'readonly', function (o) { return o.getAll(); }); };
+  var get = function (s, k) { return st(s, 'readonly', function (o) { return o.get(k); }); };
+  var put = function (s, v) { return st(s, 'readwrite', function (o) { return o.put(v); }); };
+  var del = function (s, k) { return st(s, 'readwrite', function (o) { return o.delete(k); }); };
+
+  var P = { on: false, audit: null, tab: 'etat', target: null, timer: null, urls: new Map() };
+  function touch() { P.audit.updated = Date.now(); $('#save').textContent = '…'; clearTimeout(P.timer); P.timer = setTimeout(flush, 300); }
+  function flush() {
+    clearTimeout(P.timer); P.timer = null;
+    if (!P.audit) return Promise.resolve();
+    return put('audits', P.audit).then(function () { $('#save').textContent = '✓ ' + new Date().toLocaleTimeString('fr-FR'); })
+      .catch(function (e) { $('#save').textContent = '⚠ non enregistré'; note('Erreur d\'enregistrement : ' + e.message, 5000); });
+  }
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden' && P.timer) flush(); });
+  window.addEventListener('pagehide', function () { if (P.timer) flush(); });
+
+  /* ---------- Barre d'onglets PRAEMIA (distincte de celle de Gray) ---------- */
+  var nav = document.createElement('nav');
+  nav.id = 'ptabs'; nav.className = 'hidden'; nav.setAttribute('aria-label', 'Sections PRAEMIA');
+  nav.innerHTML = '<button type="button" data-pt="etat">État technique</button><button type="button" data-pt="photos">Photos</button><button type="button" data-pt="export">Export</button>';
+  var grayNav = $('#tabs');
+  (grayNav || $('header')).insertAdjacentElement('afterend', nav);
+  nav.addEventListener('click', function (e) { var b = e.target.closest('[data-pt]'); if (b) show(b.dataset.pt); });
+
+  /* ---------- Carte « Mission » injectée sur l'accueil Gray ----------
+     Détection par observation de la page : fonctionne quelle que soit la version de app.js. */
+  function missionCard(value) {
+    return '<div class="card" id="missionCard"><h2>Mission</h2><label class="f"><span>Choisir la mission</span>' +
+      '<select id="missionSel"><option value="Gray"' + (value === 'Gray' ? ' selected' : '') + '>Gray – audit patrimonial (Mortsauf actuel)</option>' +
+      '<option value="PRAEMIA"' + (value === 'PRAEMIA' ? ' selected' : '') + '>PRAEMIA – état technique et photos</option></select></label>' +
+      '<p class="mut">Extension ' + VERSION + '</p></div>';
+  }
+  function bindMission() {
+    var s = $('#missionSel'); if (!s) return;
+    s.onchange = function () {
+      try { localStorage.setItem('mortsaufMission', s.value); } catch (e) { /* stockage indisponible */ }
+      if (s.value === 'PRAEMIA') praemiaHome(); else grayHome();
+    };
+  }
+  function isGrayHome(main) {
+    var hs = main.querySelectorAll('h2');
+    for (var i = 0; i < hs.length; i++) if (/Nouvel audit/.test(hs[i].textContent) && !hs[i].closest('[data-praemia]')) return hs[i].closest('.card');
+    return null;
+  }
+  var pending = false; // PRAEMIA à afficher dès que l'accueil Gray a été rendu une première fois
+  function decorate() {
+    var main = $('#main'); if (!main) return;
+    if (pending && isGrayHome(main)) { pending = false; praemiaHome(); return; }
+    if (P.on) return;
+    nav.classList.add('hidden');
+    var card = isGrayHome(main);
+    if (card && !$('#missionCard')) { card.insertAdjacentHTML('beforebegin', missionCard('Gray')); bindMission(); }
+  }
+  var main0 = $('#main');
+  if (main0) new MutationObserver(decorate).observe(main0, { childList: true });
+
+  function grayHome() {
+    P.on = false; P.audit = null; nav.classList.add('hidden');
+    var b = $('#bHome'); if (b && typeof b.onclick === 'function') b.onclick(); // accueil Gray d'origine
+  }
+  // Bouton ☰ : en PRAEMIA, retour à l'accueil PRAEMIA ; sinon comportement d'origine
+  var bh = $('#bHome');
+  if (bh) bh.addEventListener('click', function (e) {
+    if (!P.on) return;
+    e.stopImmediatePropagation(); e.preventDefault();
+    flush().then(praemiaHome);
+  }, true);
+
+  /* ---------- Accueil PRAEMIA ---------- */
+  function praemiaHome() {
+    P.on = true; P.audit = null;
+    if (grayNav) grayNav.classList.add('hidden');
+    nav.classList.add('hidden');
+    $('#title').textContent = 'Mortsauf – PRAEMIA'; $('#save').textContent = '';
+    return all('audits').then(function (list) {
+      list.sort(function (a, b) { return b.updated - a.updated; });
+      $('#main').innerHTML = '<div data-praemia>' + missionCard('PRAEMIA') +
+        '<div class="card"><h2>Nouvel audit PRAEMIA</h2>' +
+        '<label class="f"><span>Code du site</span><input id="pCode" placeholder="ex. PSY008" autocomplete="off"></label>' +
+        '<label class="f"><span>Nom du site</span><input id="pNom" placeholder="ex. Clinique Piétat – Barbazan-Debat" autocomplete="off"></label>' +
+        '<button type="button" class="btn big" id="pNew">Créer l\'audit</button></div>' +
+        '<div class="card"><h2>Audits PRAEMIA sur cette tablette (' + list.length + ')</h2>' +
+        (list.length ? list.map(function (a) {
+          var uns = !a.exported || a.updated > a.exported;
+          return '<div class="card audit"><div><b>' + esc(a.code) + ' – ' + esc(a.nom) + '</b><div class="mut">modifié ' + new Date(a.updated).toLocaleString('fr-FR') + ' · ' + a.rows.length + ' élément(s) · ' + a.ph.length + ' photo(s)</div>' +
+            '<div class="mut" style="color:' + (uns ? 'var(--warn)' : 'var(--ok)') + '">' + (uns ? '⚠ Modifications non exportées' : '✓ Exporté le ' + new Date(a.exported).toLocaleString('fr-FR')) + '</div></div>' +
+            '<div><button type="button" class="btn" data-po="' + esc(a.id) + '">Ouvrir</button><button type="button" class="btn sec" data-pd="' + esc(a.id) + '" aria-label="Supprimer">🗑</button></div></div>';
+        }).join('') : '<p class="mut">Aucun audit PRAEMIA.</p>') + '</div>' +
+        '<div class="card"><h2>Restaurer une sauvegarde PRAEMIA</h2><p class="mut">Recharge un ZIP exporté depuis le parcours PRAEMIA (données + photos).</p>' +
+        '<button type="button" class="btn sec" id="pRest">Choisir un fichier ZIP</button><input type="file" id="pRestFile" accept=".zip,application/zip" class="hidden"></div></div>';
+      bindMission();
+      $('#pNew').onclick = function () {
+        var code = $('#pCode').value.trim(), nom = $('#pNom').value.trim();
+        if (!code || !nom) return note('Renseignez le code et le nom du site');
+        var a = { id: 'PR-' + safe(code) + '-' + Date.now().toString(36), code: code, nom: nom, created: Date.now(), updated: Date.now(), exported: 0, rows: [], ph: [], cnt: {} };
+        put('audits', a).then(function () { openAudit(a.id); });
+      };
+      $('#main').querySelectorAll('[data-po]').forEach(function (b) { b.onclick = function () { openAudit(b.dataset.po); }; });
+      $('#main').querySelectorAll('[data-pd]').forEach(function (b) { b.onclick = function () { removeAudit(b.dataset.pd); }; });
+      $('#pRest').onclick = function () { $('#pRestFile').click(); };
+      $('#pRestFile').onchange = restore;
+    });
+  }
+  function removeAudit(id) {
+    get('audits', id).then(function (a) {
+      if (!a) return;
+      var warn = (!a.exported || a.updated > a.exported) ? '\n\n⚠ Modifications NON exportées.' : '';
+      if (!confirm('Supprimer l\'audit « ' + a.code + ' – ' + a.nom + ' » et ses ' + a.ph.length + ' photo(s) ?' + warn)) return;
+      return Promise.all(a.ph.map(function (p) { return del('photos', p.id); })).then(function () { return del('audits', id); }).then(praemiaHome);
+    });
+  }
+  function openAudit(id) {
+    return get('audits', id).then(function (a) {
+      if (!a) return praemiaHome();
+      P.on = true; P.audit = a;
+      if (grayNav) grayNav.classList.add('hidden');
+      nav.classList.remove('hidden');
+      $('#title').textContent = 'PRAEMIA – ' + a.code + ' – ' + a.nom;
+      show(P.tab);
+    });
+  }
+  function show(t) {
+    P.tab = t;
+    nav.querySelectorAll('button').forEach(function (b) { b.classList.toggle('on', b.dataset.pt === t); });
+    ({ etat: rEtat, photos: rPhotos, export: rExport })[t]();
+    window.scrollTo(0, 0);
+  }
+
+  /* ---------- Onglet État technique ---------- */
+  function sousDomaines(d) { var s = []; BDD.forEach(function (x) { if ((!d || x.d === d) && s.indexOf(x.s) < 0) s.push(x.s); }); return s; }
+  function types(d, s) { return BDD.filter(function (x) { return (!d || x.d === d) && (!s || x.s === s); }); }
+  function ref(t) { for (var i = 0; i < BDD.length; i++) if (BDD[i].t === t) return BDD[i]; return null; }
+  function rowPhotos(r) { return P.audit.ph.filter(function (p) { return p.row === r.id; }); }
+  function refText(r) {
+    var m = ref(r.type);
+    return m ? 'BDD matériel : unité ' + esc(m.u) + ' · vie théorique ' + esc(m.v) + ' ans · vie étendue ' + esc(m.ve) + ' ans · prix unitaire ' + esc(m.p) + ' €'
+      : (r.type ? 'Type saisi librement (absent de la BDD matériel)' : 'Choisir un type d\'équipement');
+  }
+  function rowCard(r, i) {
+    var tl = types(r.domaine, r.sousDomaine), ph = rowPhotos(r);
+    var inList = tl.some(function (x) { return x.t === r.type; });
+    return '<div class="card row' + (r.etat ? ' done' : '') + '" data-r="' + esc(r.id) + '">' +
+      '<div class="audit"><h3>N° ' + (i + 1) + (r.type ? ' – ' + esc(r.type) : '') + '</h3><button type="button" class="btn sec" data-rdel>Retirer</button></div>' +
+      '<div class="grid">' +
+      '<label class="f"><span>Domaine</span><select data-k="domaine"><option value="">— Choisir —</option>' + opts(DOMAINES, r.domaine) + '</select></label>' +
+      '<label class="f"><span>Sous domaine</span><select data-k="sousDomaine"><option value="">— Choisir —</option>' + opts(sousDomaines(r.domaine), r.sousDomaine) + '</select></label>' +
+      '<label class="f"><span>Type d\'équipement</span><select data-k="type"><option value="">— Choisir —</option>' + opts(tl.map(function (x) { return x.t; }), r.type) +
+      (r.type && !inList ? '<option selected value="' + esc(r.type) + '">' + esc(r.type) + '</option>' : '') + '</select></label>' +
+      '<label class="f"><span>Criticité</span><select data-k="criticite">' + opts(CRIT, r.criticite) + '</select></label>' +
+      '<label class="f"><span>Marque, modèle et caractéristique</span><input data-k="marque" value="' + esc(r.marque) + '"></label>' +
+      '<label class="f"><span>Quantité (Q)</span><input data-k="q" type="number" inputmode="decimal" min="0" step="any" value="' + esc(r.q) + '"></label>' +
+      '<label class="f"><span>Unité</span><input data-k="unite" value="' + esc(r.unite) + '"></label>' +
+      '<label class="f"><span>Site</span><input data-k="site" value="' + esc(r.site) + '"></label>' +
+      '<label class="f"><span>Bât.</span><input data-k="bat" value="' + esc(r.bat) + '"></label>' +
+      '<label class="f"><span>Étage</span><input data-k="etage" value="' + esc(r.etage) + '"></label>' +
+      '<label class="f"><span>Local</span><input data-k="local" value="' + esc(r.local) + '"></label>' +
+      '<label class="f"><span>Année de mise en service</span><input data-k="annee" type="number" inputmode="numeric" min="1800" max="2100" value="' + esc(r.annee) + '"></label>' +
+      '<label class="f"><span>État</span><select data-k="etat"><option value="">— Choisir —</option>' + opts(ETATS, r.etat) + '</select></label></div>' +
+      '<label class="f"><span>Constat / Désordre</span><textarea data-k="constat">' + esc(r.constat) + '</textarea></label>' +
+      '<label class="f"><span>Préconisation TRAVAUX</span><textarea data-k="preco">' + esc(r.preco) + '</textarea></label>' +
+      '<div class="auto" data-ref>' + refText(r) + '</div>' +
+      '<div style="margin-top:8px"><button type="button" class="btn" data-rcam>📷 Photo désordre</button><button type="button" class="btn sec" data-rgal>🖼 Galerie</button>' +
+      '<span class="mut"> ' + ph.length + ' photo(s)</span></div>' +
+      '<div class="thumbs">' + ph.map(thumb).join('') + '</div></div>';
+  }
+  function thumb(p) { return '<div class="thumb"><img data-pth="' + esc(p.id) + '" alt="' + esc(p.name) + '"><b>' + esc(p.n) + '</b><button type="button" data-pdel="' + esc(p.id) + '" aria-label="Supprimer la photo">✕</button></div>'; }
+  function rEtat() {
+    var a = P.audit;
+    $('#main').innerHTML = '<div data-praemia><div class="card"><h2>État technique</h2><p class="mut">Champs repris de la feuille « Etat technique » ; listes Domaine › Sous domaine › Type issues de la « BDD matériel » (' + BDD.length + ' références). Durées et prix sont affichés pour information, les calculs restent dans la trame.</p>' +
+      '<button type="button" class="btn big" id="pAdd">+ Ajouter un élément</button></div><div id="pRows">' + a.rows.map(rowCard).join('') + '</div>' +
+      (a.rows.length > 2 ? '<button type="button" class="btn big" id="pAdd2">+ Ajouter un élément</button>' : '') + '</div>';
+    var add = function () {
+      var last = a.rows[a.rows.length - 1] || {};
+      a.rows.push({ id: 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), domaine: last.domaine || '', sousDomaine: last.sousDomaine || '', type: '', criticite: '', marque: '', q: '', unite: '', site: last.site || a.code, bat: last.bat || '', etage: last.etage || '', local: '', annee: '', constat: '', etat: '', preco: '' });
+      touch(); rEtat();
+      var cards = $('#pRows').querySelectorAll('[data-r]'); if (cards.length) cards[cards.length - 1].scrollIntoView({ block: 'start' });
+    };
+    $('#pAdd').onclick = add; if ($('#pAdd2')) $('#pAdd2').onclick = add;
+    var rows = $('#pRows');
+    rows.addEventListener('input', onField); rows.addEventListener('change', onField);
+    rows.addEventListener('click', onRowClick);
+    loadThumbs(rows);
+  }
+  function onField(e) {
+    var el = e.target.closest('[data-k]'), card = e.target.closest('[data-r]'); if (!el || !card) return;
+    if (e.type === 'input' && el.tagName === 'SELECT') return;
+    var r = P.audit.rows.find(function (x) { return x.id === card.dataset.r; }); if (!r) return;
+    var k = el.dataset.k;
+    if (el.type === 'number' && el.value !== '' && !isFinite(+el.value)) return note('Nombre invalide');
+    r[k] = el.value;
+    if (k === 'domaine') { r.sousDomaine = ''; r.type = ''; }
+    if (k === 'sousDomaine') { r.type = ''; }
+    if (k === 'type') { var m = ref(r.type); if (m) { r.unite = m.u; r.domaine = m.d; r.sousDomaine = m.s; } }
+    touch();
+    if (k === 'domaine' || k === 'sousDomaine' || k === 'type' || k === 'etat') redrawRow(r);
+  }
+  function redrawRow(r) {
+    var card = $('[data-r="' + r.id + '"]'); if (!card) return;
+    var i = P.audit.rows.indexOf(r), d = document.createElement('div'); d.innerHTML = rowCard(r, i);
+    card.replaceWith(d.firstElementChild); loadThumbs($('[data-r="' + r.id + '"]'));
+  }
+  function onRowClick(e) {
+    var card = e.target.closest('[data-r]'); if (!card) return;
+    var r = P.audit.rows.find(function (x) { return x.id === card.dataset.r; }); if (!r) return;
+    if (e.target.closest('[data-rdel]')) {
+      var ph = rowPhotos(r);
+      if (!confirm('Retirer cet élément' + (ph.length ? ' et ses ' + ph.length + ' photo(s) de désordre' : '') + ' ?')) return;
+      Promise.all(ph.map(function (p) { return dropPhoto(p.id); })).then(function () { P.audit.rows = P.audit.rows.filter(function (x) { return x !== r; }); touch(); rEtat(); });
+    } else if (e.target.closest('[data-rcam]')) pick(DES[0], r.id, true);
+    else if (e.target.closest('[data-rgal]')) pick(DES[0], r.id, false);
+    else if (e.target.closest('[data-pdel]')) {
+      if (!confirm('Supprimer cette photo ?')) return;
+      dropPhoto(e.target.closest('[data-pdel]').dataset.pdel).then(function () { redrawRow(r); });
+    }
+  }
+
+  /* ---------- Photos ---------- */
+  var cam = document.createElement('input'); cam.type = 'file'; cam.accept = 'image/*'; cam.setAttribute('capture', 'environment'); cam.className = 'hidden';
+  var gal = document.createElement('input'); gal.type = 'file'; gal.accept = 'image/*'; gal.multiple = true; gal.className = 'hidden';
+  document.body.appendChild(cam); document.body.appendChild(gal);
+  cam.onchange = gal.onchange = onFiles;
+  function pick(cat, rowId, camera) { P.target = { cat: cat, row: rowId || null }; (camera ? cam : gal).click(); }
+  function catInfo(id) { if (id === DES[0]) return DES; for (var i = 0; i < CATS.length; i++) if (CATS[i][0] === id) return CATS[i]; return null; }
+  function compress(file) {
+    var url = URL.createObjectURL(file), img = new Image(); img.src = url;
+    return img.decode().then(function () {
+      var k = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight)), cv = document.createElement('canvas');
+      cv.width = Math.round(img.naturalWidth * k); cv.height = Math.round(img.naturalHeight * k);
+      cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      return new Promise(function (ok, ko) { cv.toBlob(function (b) { b ? ok(b) : ko(new Error('Compression impossible')); }, 'image/jpeg', 0.82); });
+    }).finally(function () { URL.revokeObjectURL(url); });
+  }
+  function onFiles(e) {
+    var files = Array.prototype.slice.call(e.target.files); e.target.value = '';
+    var a = P.audit, t = P.target; if (!files.length || !a || !t) return;
+    var info = catInfo(t.cat), chain = Promise.resolve();
+    files.forEach(function (f) {
+      chain = chain.then(function () {
+        return compress(f).then(function (blob) {
+          var n = (a.cnt[t.cat] || 0) + 1; a.cnt[t.cat] = n;
+          var num = String(n).padStart(3, '0');
+          var name = safe(a.code) + '_' + info[2] + '_' + num + '.jpg';
+          var id = a.id + '-' + t.cat + '-' + num + '-' + Date.now().toString(36);
+          return put('photos', { id: id, blob: blob }).then(function () {
+            a.ph.push({ id: id, cat: t.cat, n: n, name: name, row: t.row, com: '', ts: Date.now() }); touch();
+          });
+        }).catch(function (err) { note('Photo non enregistrée : ' + err.message, 5000); });
+      });
+    });
+    chain.then(flush).then(function () {
+      if (P.tab === 'etat' && t.row) { var r = a.rows.find(function (x) { return x.id === t.row; }); if (r) redrawRow(r); }
+      else if (P.tab === 'photos') rPhotos();
+    });
+  }
+  function dropPhoto(id) {
+    P.audit.ph = P.audit.ph.filter(function (p) { return p.id !== id; });
+    if (P.urls.has(id)) { URL.revokeObjectURL(P.urls.get(id)); P.urls.delete(id); }
+    touch(); return del('photos', id);
+  }
+  function loadThumbs(root) {
+    if (!root) return;
+    root.querySelectorAll('[data-pth]').forEach(function (img) {
+      var id = img.dataset.pth;
+      if (P.urls.has(id)) { img.src = P.urls.get(id); return; }
+      get('photos', id).then(function (rec) { if (rec) { P.urls.set(id, URL.createObjectURL(rec.blob)); img.src = P.urls.get(id); } });
+    });
+  }
+  function rowLabel(rowId) { var i = P.audit.rows.findIndex(function (x) { return x.id === rowId; }); return i < 0 ? 'élément retiré' : 'N° ' + (i + 1) + ' – ' + (P.audit.rows[i].type || 'sans type'); }
+  function rPhotos() {
+    var a = P.audit;
+    var html = '<div data-praemia><div class="card"><h2>Photos</h2><p class="mut">Choisissez le sujet avant la prise de vue : la photo est nommée et rangée dans le dossier correspondant. Les photos de désordre se prennent depuis l\'onglet État technique.</p><div class="grid">' +
+      CATS.map(function (c) {
+        var n = a.ph.filter(function (p) { return p.cat === c[0]; }).length;
+        return '<div class="card"><h3>' + esc(c[1]) + ' <span class="badge">' + n + '</span></h3><button type="button" class="btn" data-ccam="' + c[0] + '">📷 Photo</button><button type="button" class="btn sec" data-cgal="' + c[0] + '">🖼 Galerie</button></div>';
+      }).join('') + '</div></div>';
+    CATS.concat([DES]).forEach(function (c) {
+      var ph = a.ph.filter(function (p) { return p.cat === c[0]; }); if (!ph.length) return;
+      html += '<details class="card"' + (c[0] === DES[0] ? '' : ' open') + '><summary>' + esc(c[1]) + ' (' + ph.length + ')</summary>' + ph.map(function (p) {
+        return '<div class="card" style="display:flex;gap:12px;align-items:flex-start"><div class="thumbs" style="margin:0">' + thumb(p) + '</div><div style="flex:1"><div class="mut">' + esc(p.name) + (p.row ? ' · ' + esc(rowLabel(p.row)) : '') + '</div>' +
+          '<input type="text" placeholder="Commentaire" data-pcom="' + esc(p.id) + '" value="' + esc(p.com) + '"></div></div>';
+      }).join('') + '</details>';
+    });
+    $('#main').innerHTML = html + '</div>';
+    var m = $('#main');
+    m.querySelectorAll('[data-ccam]').forEach(function (b) { b.onclick = function () { pick(b.dataset.ccam, null, true); }; });
+    m.querySelectorAll('[data-cgal]').forEach(function (b) { b.onclick = function () { pick(b.dataset.cgal, null, false); }; });
+    m.querySelectorAll('[data-pcom]').forEach(function (i) { i.oninput = function () { var p = a.ph.find(function (x) { return x.id === i.dataset.pcom; }); if (p) { p.com = i.value; touch(); } }; });
+    m.querySelectorAll('[data-pdel]').forEach(function (b) { b.onclick = function () { if (confirm('Supprimer cette photo ?')) dropPhoto(b.dataset.pdel).then(rPhotos); }; });
+    loadThumbs(m);
+  }
+
+  /* ---------- Export ZIP ---------- */
+  var CRC = (function () { var t = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  function crc32(u) { var c = 0xFFFFFFFF; for (var i = 0; i < u.length; i++) c = CRC[(c ^ u[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function makeZip(files) {
+    var enc = new TextEncoder(), parts = [], cd = [], off = 0, d = new Date();
+    var dt = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), dd = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    files.forEach(function (f) {
+      var name = enc.encode(f.name), data = f.data, crc = crc32(data), h = new DataView(new ArrayBuffer(30)), c = new DataView(new ArrayBuffer(46));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(10, dt, true); h.setUint16(12, dd, true);
+      h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, name.length, true);
+      parts.push(h.buffer, name, data);
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(12, dt, true); c.setUint16(14, dd, true);
+      c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, name.length, true); c.setUint32(42, off, true);
+      cd.push(c.buffer, name); off += 30 + name.length + data.length;
+    });
+    var size = cd.reduce(function (s, x) { return s + x.byteLength; }, 0), e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, size, true); e.setUint32(16, off, true);
+    return new Blob(parts.concat(cd, [e.buffer]), { type: 'application/zip' });
+  }
+  function readZip(blob) {
+    return blob.arrayBuffer().then(function (ab) {
+      var buf = new Uint8Array(ab), dv = new DataView(ab), dec = new TextDecoder(), p = buf.length - 22, out = {};
+      while (p >= 0 && dv.getUint32(p, true) !== 0x06054b50) p--;
+      if (p < 0) throw new Error('ZIP illisible');
+      var n = dv.getUint16(p + 10, true), o = dv.getUint32(p + 16, true), chain = Promise.resolve();
+      for (var i = 0; i < n; i++) {
+        (function (o) {
+          var meth = dv.getUint16(o + 10, true), csz = dv.getUint32(o + 20, true), nl = dv.getUint16(o + 28, true), lo = dv.getUint32(o + 42, true);
+          var name = dec.decode(buf.subarray(o + 46, o + 46 + nl)), start = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true), data = buf.slice(start, start + csz);
+          chain = chain.then(function () {
+            if (meth === 0) { out[name] = data; return; }
+            if (meth !== 8 || typeof DecompressionStream === 'undefined') throw new Error('Compression du ZIP non prise en charge');
+            return new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer().then(function (x) { out[name] = new Uint8Array(x); });
+          });
+        })(o);
+        o += 46 + dv.getUint16(o + 28, true) + dv.getUint16(o + 30, true) + dv.getUint16(o + 32, true);
+      }
+      return chain.then(function () { return out; });
+    });
+  }
+  function csv(rows) { return '\ufeff' + rows.map(function (r) { return r.map(function (v) { return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; }).join(';'); }).join('\r\n') + '\r\n'; }
+  function etatRows(a) {
+    return [FIELDS.map(function (f) { return f[1] + ' (' + f[2] + ')'; })].concat(a.rows.map(function (r) {
+      return FIELDS.map(function (f) { return f[0] === 'photo' ? rowPhotos(r).map(function (p) { return p.name; }).join(', ') : r[f[0]]; });
+    }));
+  }
+  function buildExport(a) {
+    var enc = new TextEncoder(), root = safe(a.code), files = [], missing = [];
+    files.push({ name: root + '/' + root + '_PRAEMIA_etat_technique.csv', data: enc.encode(csv(etatRows(a))) });
+    files.push({ name: root + '/' + root + '_PRAEMIA_photos.csv', data: enc.encode(csv([['Dossier', 'Fichier', 'Élément lié', 'Commentaire', 'Date']].concat(a.ph.map(function (p) {
+      return [catInfo(p.cat)[2], p.name, p.row ? rowLabel(p.row) : '', p.com, new Date(p.ts).toLocaleString('fr-FR')];
+    })))) });
+    files.push({ name: root + '/' + root + '_PRAEMIA_sauvegarde.json', data: enc.encode(JSON.stringify({ app: 'mortsauf-praemia', version: 2, audit: a }, null, 1)) });
+    var chain = Promise.resolve();
+    CATS.concat([DES]).forEach(function (c) {
+      var ph = a.ph.filter(function (p) { return p.cat === c[0]; });
+      if (!ph.length) files.push({ name: root + '/' + c[2] + '/', data: new Uint8Array(0) });
+      ph.forEach(function (p) {
+        chain = chain.then(function () { return get('photos', p.id); }).then(function (rec) {
+          if (!rec) { missing.push(p.name); return; }
+          return rec.blob.arrayBuffer().then(function (x) { files.push({ name: root + '/' + c[2] + '/' + p.name, data: new Uint8Array(x) }); });
+        });
+      });
+    });
+    return chain.then(function () {
+      var stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '_');
+      return { blob: makeZip(files), name: 'PRAEMIA_' + root + '_' + stamp + '.zip', missing: missing };
+    });
+  }
+  function rExport() {
+    var a = P.audit, filled = a.rows.filter(function (r) { return r.type && r.etat; }).length;
+    var noEtat = a.rows.filter(function (r) { return !r.etat; }).length;
+    var desSans = a.rows.filter(function (r) { return r.constat && !rowPhotos(r).length; }).length;
+    $('#main').innerHTML = '<div data-praemia><div class="card"><h2>Bilan de saisie</h2><ul>' +
+      '<li>' + a.rows.length + ' élément(s) technique(s), dont ' + filled + ' complet(s) (type + état)</li>' +
+      (noEtat ? '<li style="color:var(--warn)">' + noEtat + ' élément(s) sans état renseigné</li>' : '') +
+      (desSans ? '<li style="color:var(--warn)">' + desSans + ' constat(s) sans photo de désordre</li>' : '') +
+      CATS.concat([DES]).map(function (c) { return '<li>' + esc(c[1]) + ' : ' + a.ph.filter(function (p) { return p.cat === c[0]; }).length + ' photo(s)</li>'; }).join('') + '</ul></div>' +
+      '<div class="card"><h2>Export</h2><p class="mut">ZIP : dossier ' + esc(safe(a.code)) + ' contenant l\'état technique (CSV, colonnes B à Q de la trame), le manifeste photos, la sauvegarde restaurable et les 7 dossiers photos.</p>' +
+      '<button type="button" class="btn big" id="pZip">⬇ Enregistrer le ZIP</button>' +
+      (navigator.canShare ? '<button type="button" class="btn big sec" id="pShare">↗ Partager le ZIP</button>' : '') + '</div></div>';
+    $('#pZip').onclick = function () {
+      flush().then(function () { return buildExport(a); }).then(function (x) {
+        var url = URL.createObjectURL(x.blob), l = document.createElement('a'); l.href = url; l.download = x.name; document.body.appendChild(l); l.click(); l.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+        return mark().then(function () { note(x.missing.length ? 'Export fait – photos introuvables : ' + x.missing.join(', ') : 'ZIP enregistré – vérifiez Fichiers / Téléchargements', 5000); rExport(); });
+      }).catch(function (e) { note('Export impossible : ' + e.message, 5000); });
+    };
+    if ($('#pShare')) $('#pShare').onclick = function () {
+      flush().then(function () { return buildExport(a); }).then(function (x) {
+        var file = new File([x.blob], x.name, { type: 'application/zip' });
+        if (!navigator.canShare({ files: [file] })) return note('Partage non pris en charge – utilisez « Enregistrer le ZIP »');
+        return navigator.share({ files: [file], title: x.name }).then(mark).then(rExport);
+      }).catch(function (e) { if (e.name !== 'AbortError') note('Partage impossible : ' + e.message, 5000); });
+    };
+  }
+  function mark() { P.audit.exported = Date.now(); return put('audits', P.audit); }
+
+  function restore(e) {
+    var f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    readZip(f).then(function (z) {
+      var key = Object.keys(z).find(function (n) { return /_PRAEMIA_sauvegarde\.json$/.test(n); });
+      if (!key) throw new Error('ce ZIP n\'est pas une sauvegarde PRAEMIA');
+      var o = JSON.parse(new TextDecoder().decode(z[key])), a = o.audit;
+      if (o.app !== 'mortsauf-praemia' || !a || !a.id) throw new Error('format invalide');
+      var root = key.split('/')[0];
+      return get('audits', a.id).then(function (ex) {
+        if (ex && !confirm('Un audit identique existe sur la tablette. Le remplacer ?')) return;
+        var miss = 0;
+        return Promise.all((ex ? ex.ph : []).map(function (p) { return del('photos', p.id); })).then(function () {
+          return Promise.all(a.ph.map(function (p) {
+            var data = z[root + '/' + catInfo(p.cat)[2] + '/' + p.name];
+            if (!data) { miss++; return null; }
+            return put('photos', { id: p.id, blob: new Blob([data], { type: 'image/jpeg' }) });
+          }));
+        }).then(function () { return put('audits', a); }).then(function () {
+          note('Audit PRAEMIA restauré' + (miss ? ' (' + miss + ' photo(s) absente(s) du ZIP)' : ''), 4000); praemiaHome();
+        });
+      });
+    }).catch(function (err) { note('Restauration impossible : ' + err.message, 5000); });
+  }
+
+  /* ---------- Démarrage ---------- */
+  var last = 'Gray'; try { last = localStorage.getItem('mortsaufMission') || 'Gray'; } catch (e) { /* ignoré */ }
+  ready.then(function () {
+    if (last !== 'PRAEMIA') return decorate();
+    if ($('#main') && isGrayHome($('#main'))) return praemiaHome();
+    pending = true; setTimeout(function () { if (pending) { pending = false; praemiaHome(); } }, 2500);
+  })
+    .catch(function (e) { note('Stockage PRAEMIA indisponible : ' + e.message, 6000); });
+  window.MORTSAUF_MISSION = VERSION;
 })();
